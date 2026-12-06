@@ -1,4 +1,4 @@
-setfpscap(15)
+setfpscap(30)
 if game.GameId ~= 10769787444 then
 	warn("[SlimeFarm] wrong game")
 	return
