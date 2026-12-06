@@ -1,0 +1,4450 @@
+setfpscap(15)
+if game.GameId ~= 10769787444 then
+	warn("[SlimeFarm] wrong game")
+	return
+end
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if env.SlimeFarmHeadless then
+
+	local prev = env.SlimeFarmHeadless
+	pcall(prev.Stop, prev.DataModel ~= nil and prev.DataModel ~= game)
+end
+
+local Players = game:GetService("Players")
+local CollectionService = game:GetService("CollectionService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local GuiService = game:GetService("GuiService")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+
+local EnemyConfig = require(Shared.Config.EnemyConfig)
+local WeaponConfig = require(Shared.Config.WeaponConfig)
+local SharedRemotes = require(Shared.Remotes)
+
+local CFG = {
+
+	Weapon = "Scepter",
+	PreferWeaponId = "SoulScepter",
+	ScepterDistance = 15,
+	ScepterDodge = 7,
+	ScepterAimHeight = 1,
+	BowDraw = 1,
+
+	MobRadius = 1000,
+	MovementMode = "CFrame",
+	AutoBackstep = true,
+	AutoCamera = true,
+	Interval = 0,
+
+	NoDamageTimeout = 8,
+	StuckTimeout = 8,
+	MobStuckTimeout = 8,
+	RetargetThreshold = 2,
+	RepathInterval = 1,
+	UnstickEnabled = true,
+	UnstickAfter = 25,
+
+	BossRush = true,
+
+	StartAtCentralIsland = true,
+	StartDelay = 2,
+	StartAttempts = 4,
+
+	Report = true,
+	Webhook = "",
+	ReportInterval = 30,
+	ReportResume = 300,
+	CoinPath = nil,
+
+	Optimize = true,
+	FpsCap = 7,
+	StripVisuals = true,
+	StripSound = true,
+	StripMaterials = true,
+	HideGui = true,
+	HideOtherPlayers = true,
+	ThrottlePhysics = true,
+	GuiKeep = {"SlimeCounterGui"},
+	Counter = true,
+	ToggleKey = Enum.KeyCode.RightShift,
+	RestoreFps = 60,
+	Kill3D = false,
+	KillRemoteAnimators = false,
+	Verbose = true,
+}
+
+local ATTACK_RANGE = math.huge
+for _, w in pairs(WeaponConfig.Weapons) do
+	if type(w.reachStuds) == "number" and w.reachStuds >= 2 then
+		ATTACK_RANGE = math.min(ATTACK_RANGE, w.reachStuds)
+	end
+end
+if ATTACK_RANGE == math.huge then
+	ATTACK_RANGE = 5
+end
+
+local WALK_MOB_DISTANCE = math.max(1.5, ATTACK_RANGE - 0.3)
+local WALK_COMBAT_DISTANCE = ATTACK_RANGE + 4
+local DODGE_DISTANCE = math.max(1.5, ATTACK_RANGE * 0.75)
+
+local perfConns = {}
+local Perf = {on = true}
+
+if CFG.Optimize then
+	local fpsCap = type(CFG.FpsCap) == "number" and math.max(0, CFG.FpsCap) or 0
+
+	local function setprop(obj, key, value)
+		pcall(function()
+			obj[key] = value
+		end)
+	end
+
+	local function service(name)
+		local ok, s = pcall(game.GetService, game, name)
+		return ok and s or nil
+	end
+
+	-- remember the original settings so the OFF button can put them back
+	local saved = {}
+	local function capture(obj, keys)
+		if not obj then
+			return
+		end
+		local t = {obj = obj, vals = {}}
+		for _, k in ipairs(keys) do
+			local ok, v = pcall(function()
+				return obj[k]
+			end)
+			if ok then
+				t.vals[k] = v
+			end
+		end
+		saved[#saved + 1] = t
+	end
+	local guiWas = setmetatable({}, {__mode = "k"})
+	pcall(function()
+		capture(settings().Rendering, {"QualityLevel", "MeshPartDetailLevel", "EagerBulkExecution"})
+	end)
+	pcall(function()
+		capture(UserSettings():GetService("UserGameSettings"), {"SavedQualityLevel", "GraphicsQualityLevel", "MasterVolume"})
+	end)
+	pcall(function()
+		capture(settings().Physics, {"AllowSleep", "PhysicsEnvironmentalThrottle", "ThrottleAdjustTime"})
+	end)
+	capture(Lighting, {"GlobalShadows", "FogEnd", "FogStart", "ShadowSoftness", "Brightness",
+		"EnvironmentDiffuseScale", "EnvironmentSpecularScale"})
+	capture(service("SoundService"), {"AmbientReverb", "DistanceFactor", "RolloffScale"})
+	capture(service("MaterialService"), {"Use2022Materials"})
+	capture(workspace:FindFirstChildOfClass("Terrain"),
+		{"Decoration", "WaterWaveSize", "WaterWaveSpeed", "WaterReflectance", "WaterTransparency"})
+
+	if fpsCap > 0 then
+		local capped = false
+		for _, name in ipairs({"setfpscap", "set_fps_cap", "setfps"}) do
+			local fn = rawget(env, name) or rawget(_G, name)
+			if type(fn) == "function" then
+				capped = pcall(fn, fpsCap)
+				if capped then
+					break
+				end
+			end
+		end
+		if not capped then
+			pcall(function()
+				if setfpscap then
+					setfpscap(fpsCap)
+				end
+			end)
+		end
+	end
+
+	local function fflag(k, v)
+		if type(setfflag) == "function" then
+			pcall(setfflag, k, tostring(v))
+		end
+	end
+
+	if type(setfflag) == "function" then
+
+		fflag("DFIntTaskSchedulerTargetFps", fpsCap > 0 and fpsCap or 60)
+		fflag("FIntRenderShadowIntensity", 0)
+		fflag("DFFlagDebugPauseVoxelizer", true)
+		fflag("FFlagDebugSkipMeshVoxelizer", true)
+		fflag("DFIntCSGMeshQualityLevel", 0)
+		fflag("FIntDebugForceMSAASamples", 1)
+		fflag("FIntTerrainMaxGridSize", 32)
+		fflag("DFIntDebugFRMQualityLevelOverride", 1)
+		fflag("DFFlagDebugRenderForceTechnologyVoxel", true)
+		fflag("FFlagHandleAltEnterFullscreenManually", false)
+		fflag("FFlagDisablePostFx", true)
+		fflag("FFlagFastGPULightCulling3", true)
+		fflag("DFIntRenderingThrottleDelayInMS", 120)
+
+		fflag("DFIntDebugDynamicRenderKiloPixels", 1)
+		fflag("DFIntMaxFrameBufferSize", 4)
+		fflag("FIntRenderLocalLightUpdatesMax", 1)
+		fflag("FIntRenderLocalLightUpdatesMin", 1)
+		fflag("FIntRenderLocalLightFadeInMs", 0)
+		fflag("FIntRenderShadowmapBias", 0)
+		fflag("DFIntCSGLevelOfDetailSwitchingDistance", 1)
+		fflag("DFIntCSGLevelOfDetailSwitchingDistanceL12", 1)
+		fflag("DFIntCSGLevelOfDetailSwitchingDistanceL23", 1)
+		fflag("DFIntCSGLevelOfDetailSwitchingDistanceL34", 1)
+		fflag("FIntFRMMinGrassDistance", 0)
+		fflag("FIntFRMMaxGrassDistance", 0)
+		fflag("FIntRenderGrassDetailStrands", 0)
+		fflag("FIntRenderGrassHeightScaler", 0)
+		fflag("FIntTerrainArraySliceSize", 4)
+
+		fflag("DFFlagTextureQualityOverrideEnabled", true)
+		fflag("DFIntTextureQualityOverride", 0)
+		fflag("FIntDebugTextureManagerSkipMips", 1)
+		fflag("FIntTextureCompositorActiveJobs", 0)
+		fflag("DFIntTextureCompositorActiveJobs", 0)
+		fflag("DFIntPerformanceControlTextureQualityBestUtility", -1)
+		fflag("DFIntDefaultMeshCacheSizeMB", 32)
+		fflag("FIntMeshContentProviderForceCacheSize", 0)
+
+		fflag("DFIntMaxMissedWorldStepsRemembered", 1)
+		fflag("DFIntNumAssetPreloadRetries", 1)
+
+		for _, k in ipairs({
+			"ReportBatchedRaycastTelemetry", "ReportMeshStreamingTelemetry3",
+			"ReportTextureStreamingTelemetry7", "ReportMeshLodTelemetry",
+			"ReportLightTypeTelemetry", "ReportAnimationReplicationTelemetry",
+			"SendLowMemoryTelemetry2", "SendRenderFidelityTelemetry2",
+			"SendLegacyChatTelemetry", "ReportRigDescriptionCountTelemetry",
+			"ReportRbxTransportTimeDifferenceTelemetry",
+			"ReportRbxTransportTimeInitializationTelemetry",
+			"EnablePerfDataGatherTelemetry2", "EnablePerfStatsAPI",
+		}) do
+			fflag(k, "false")
+		end
+		for _, k in ipairs({
+			"CollectionServicePerformanceTelemetryThrottleHP",
+			"ClientReplicatorStatsEventsThrottleHP",
+			"TcClientReplicatorStatsEventsThrottleHP",
+			"PhysicsMemoryTelemetryHundredthsPercentage",
+			"ReportPhysicsFPSStatsForInfluxHundredthsPercentage",
+			"NetworkObjectsStatsHundredthsPercentage",
+			"ReportLatencyStatsHundredthsPercentage",
+			"ReportLodDataStatsHundredthsPercentage",
+			"ReportNetworkSyncMemoryUsage2HundredthsPercentage",
+			"HumanoidSimWorldReportPercentageHundredths",
+			"HumanoidStateChangeEventIngestThrottleHundrethsPercent",
+			"RenderShaderLoadAnalyticsHundredthPercent",
+			"RenderReportShadowMapUpdateTimeHundredthPercent",
+			"PerformanceTelemetryGlobalThrottleHundredthsPercent",
+			"PerfDataOnTelemetryV2ThrottleHundredthsPercent",
+			"PerfDataAdaptiveTelemetryV2ThrottleHundredthsPercent",
+			"FrustumPerfTelemetryThrottleHP",
+			"PathfindingStatsPerRequestThrottleHundrethsPercentPoints",
+			"LuaGcStatsInfluxHundrethsPercentage",
+			"LuauCodegenStatsEventHundredthsPercent",
+			"ParallelLuaStatsEventHundredthsPercent",
+			"TrackingGcStatsHundredths", "LogLineReportingHundredthsPercent",
+			"ScriptContextTelemetryThrottleHundredthsPercent",
+			"HttpInfluxHundredthsPercentage",
+			"ClientNetworkInfluxHundredthsPercentage",
+			"RaknetBandwidthInfluxHundredthsPercentageV2",
+		}) do
+			fflag(k, "0")
+		end
+	end
+
+	pcall(function()
+		local st = settings()
+		setprop(st.Rendering, "QualityLevel", Enum.QualityLevel.Level01)
+		setprop(st.Rendering, "MeshPartDetailLevel", Enum.MeshPartDetailLevel.Level01)
+		setprop(st.Rendering, "EagerBulkExecution", false)
+	end)
+
+	pcall(function()
+		local ugs = UserSettings():GetService("UserGameSettings")
+		setprop(ugs, "SavedQualityLevel", Enum.SavedQualitySetting.QualityLevel1)
+		setprop(ugs, "GraphicsQualityLevel", 1)
+		if CFG.StripSound then
+			setprop(ugs, "MasterVolume", 0)
+		end
+	end)
+
+	if CFG.ThrottlePhysics then
+		pcall(function()
+			local ph = settings().Physics
+			setprop(ph, "AllowSleep", true)
+			setprop(ph, "PhysicsEnvironmentalThrottle",
+				Enum.EnviromentalPhysicsThrottle.Always)
+			setprop(ph, "ThrottleAdjustTime", 0)
+		end)
+	end
+
+	if CFG.StripMaterials then
+		local materialService = service("MaterialService")
+		if materialService then
+			setprop(materialService, "Use2022Materials", false)
+			for _, v in ipairs(materialService:GetChildren()) do
+				if v:IsA("MaterialVariant") then
+					pcall(v.Destroy, v)
+				end
+			end
+		end
+	end
+
+	local POST_FX = {
+		BloomEffect = true, BlurEffect = true, SunRaysEffect = true,
+		ColorCorrectionEffect = true, DepthOfFieldEffect = true,
+		Atmosphere = true, Sky = true, Clouds = true,
+	}
+
+	pcall(function()
+		Lighting.GlobalShadows = false
+		Lighting.FogEnd = 1e10
+		Lighting.FogStart = 1e10
+		Lighting.ShadowSoftness = 0
+		Lighting.Brightness = 1
+	end)
+	setprop(Lighting, "EnvironmentDiffuseScale", 0)
+	setprop(Lighting, "EnvironmentSpecularScale", 0)
+	for _, fx in ipairs(Lighting:GetChildren()) do
+		if POST_FX[fx.ClassName] then
+			pcall(fx.Destroy, fx)
+		end
+	end
+	perfConns[#perfConns + 1] = Lighting.ChildAdded:Connect(function(fx)
+		if Perf.on and POST_FX[fx.ClassName] then
+			task.defer(function()
+				pcall(fx.Destroy, fx)
+			end)
+		end
+	end)
+
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if terrain then
+		pcall(function()
+			terrain.Decoration = false
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			terrain.WaterTransparency = 1
+		end)
+	end
+
+	if CFG.StripSound then
+		local soundService = service("SoundService")
+		if soundService then
+			setprop(soundService, "AmbientReverb", Enum.ReverbType.NoReverb)
+			setprop(soundService, "DistanceFactor", 1e6)
+			setprop(soundService, "RolloffScale", 1e6)
+		end
+	end
+
+	local rehideGui
+	if CFG.HideGui then
+		local starterGui = service("StarterGui")
+		if starterGui then
+			pcall(function()
+				starterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
+			end)
+		end
+
+		local keep = {}
+		for _, name in ipairs(CFG.GuiKeep or {}) do
+			keep[name] = true
+		end
+
+		local function hideGui(gui)
+			if Perf.on and gui:IsA("LayerCollector") and not keep[gui.Name] then
+				if guiWas[gui] == nil then
+					guiWas[gui] = gui.Enabled
+				end
+				setprop(gui, "Enabled", false)
+			end
+		end
+
+		local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if playerGui then
+			for _, g in ipairs(playerGui:GetChildren()) do
+				hideGui(g)
+			end
+			perfConns[#perfConns + 1] = playerGui.ChildAdded:Connect(function(g)
+				task.defer(hideGui, g)
+			end)
+
+			rehideGui = function()
+				for _, g in ipairs(playerGui:GetChildren()) do
+					hideGui(g)
+				end
+			end
+		end
+
+		Perf.hideGui = function()
+			if starterGui then
+				pcall(function()
+					starterGui:SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
+				end)
+			end
+			if rehideGui then
+				rehideGui()
+			end
+		end
+	end
+
+	local JUNK = {
+		ParticleEmitter = true, Smoke = true, Fire = true, Sparkles = true,
+		Trail = true, Beam = true, Explosion = true,
+		PointLight = true, SpotLight = true, SurfaceLight = true,
+		Decal = true, Texture = true, SurfaceAppearance = true,
+		Highlight = true, Sky = true, Clouds = true, Atmosphere = true,
+	}
+
+	local function protected(inst)
+		local a = inst
+		while a and a ~= workspace do
+			if a:IsA("Tool") then
+				return true
+			end
+			if a:IsA("Model") then
+				if CollectionService:HasTag(a, "Enemy") then
+					return true
+				end
+				if a:FindFirstChildOfClass("Humanoid")
+					and Players:GetPlayerFromCharacter(a) then
+					return true
+				end
+			end
+			a = a.Parent
+		end
+		return false
+	end
+
+	local function mute(d)
+		local cls = d.ClassName
+
+		if JUNK[cls] then
+			if CFG.StripVisuals and not protected(d) then
+				pcall(d.Destroy, d)
+				return
+			end
+
+			setprop(d, "Enabled", false)
+			setprop(d, "Brightness", 0)
+			setprop(d, "Transparency", 1)
+			return
+		end
+
+		if cls == "Sound" then
+			if CFG.StripSound then
+				if protected(d) then
+					setprop(d, "Volume", 0)
+					pcall(d.Stop, d)
+				else
+					pcall(d.Destroy, d)
+				end
+			end
+			return
+		end
+
+		if CFG.HideGui and d:IsA("LayerCollector") then
+			if guiWas[d] == nil then
+				guiWas[d] = d.Enabled
+			end
+			setprop(d, "Enabled", false)
+			return
+		end
+
+		if d:IsA("BasePart") then
+			setprop(d, "CastShadow", false)
+			setprop(d, "Reflectance", 0)
+			if d:IsA("MeshPart") then
+				setprop(d, "RenderFidelity", Enum.RenderFidelity.Performance)
+			end
+			return
+		end
+
+		if cls == "Humanoid" and d.Parent
+			and not Players:GetPlayerFromCharacter(d.Parent) then
+
+			setprop(d, "DisplayDistanceType",
+				Enum.HumanoidDisplayDistanceType.None)
+			return
+		end
+	end
+
+	local pending, head, tail = {}, 1, 0
+
+	perfConns[#perfConns + 1] = workspace.DescendantAdded:Connect(function(d)
+		tail = tail + 1
+		pending[tail] = d
+	end)
+
+	local lastGui = 0
+	perfConns[#perfConns + 1] = RunService.Heartbeat:Connect(function()
+		if not Perf.on then
+			if head <= tail then
+				table.clear(pending)
+				head, tail = 1, 0
+			end
+			return
+		end
+		local n = 0
+		while head <= tail and n < 600 do
+			local d = pending[head]
+			pending[head] = nil
+			head = head + 1
+			n = n + 1
+			if d.Parent then
+				pcall(mute, d)
+			end
+		end
+		if head > tail then
+			head, tail = 1, 0
+		end
+		if rehideGui then
+			local now = os.clock()
+			if now - lastGui >= 2 then
+				lastGui = now
+				pcall(rehideGui)
+			end
+		end
+	end)
+
+	task.spawn(function()
+		local all = workspace:GetDescendants()
+		for i = 1, #all do
+			pcall(mute, all[i])
+			if i % 1500 == 0 then
+				task.wait()
+			end
+		end
+		if CFG.Verbose then
+			print(("[SlimeFarm] perf: swept %d instances"):format(#all))
+		end
+	end)
+
+	if CFG.HideOtherPlayers then
+		local function strip(char)
+			if not Perf.on then
+				return
+			end
+			for _, d in ipairs(char:GetDescendants()) do
+				local cls = d.ClassName
+				if JUNK[cls] or d:IsA("Accoutrement") or d:IsA("Clothing")
+					or cls == "CharacterMesh" or cls == "ShirtGraphic" then
+					pcall(d.Destroy, d)
+				elseif d:IsA("BasePart") then
+					setprop(d, "LocalTransparencyModifier", 1)
+					setprop(d, "CastShadow", false)
+				elseif d:IsA("LayerCollector") then
+					if guiWas[d] == nil then
+						guiWas[d] = d.Enabled
+					end
+					setprop(d, "Enabled", false)
+				end
+			end
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				setprop(hum, "DisplayDistanceType",
+					Enum.HumanoidDisplayDistanceType.None)
+				setprop(hum, "HealthDisplayDistance", 0)
+				setprop(hum, "NameDisplayDistance", 0)
+				if CFG.KillRemoteAnimators then
+					local animator = hum:FindFirstChildOfClass("Animator")
+					if animator then
+						pcall(animator.Destroy, animator)
+					end
+				end
+			end
+		end
+
+		local function watch(p)
+			if p == LocalPlayer then
+				return
+			end
+			if p.Character then
+				task.spawn(strip, p.Character)
+			end
+			perfConns[#perfConns + 1] = p.CharacterAdded:Connect(function(char)
+				task.defer(strip, char)
+			end)
+		end
+
+		for _, p in ipairs(Players:GetPlayers()) do
+			watch(p)
+		end
+		perfConns[#perfConns + 1] = Players.PlayerAdded:Connect(watch)
+
+		Perf.hideOthers = function()
+			for _, p in ipairs(Players:GetPlayers()) do
+				if p ~= LocalPlayer and p.Character then
+					task.spawn(strip, p.Character)
+				end
+			end
+		end
+	end
+
+	local function setCap(n)
+		for _, name in ipairs({"setfpscap", "set_fps_cap", "setfps"}) do
+			local fn = rawget(env, name) or rawget(_G, name)
+			if type(fn) == "function" and pcall(fn, n) then
+				return
+			end
+		end
+	end
+
+	-- OFF button: give the game its GUI, fps and graphics settings back
+	function Perf.show()
+		Perf.on = false
+		setCap(CFG.RestoreFps or 60)
+		fflag("DFIntTaskSchedulerTargetFps", CFG.RestoreFps or 60)
+		for _, t in ipairs(saved) do
+			for k, v in pairs(t.vals) do
+				setprop(t.obj, k, v)
+			end
+		end
+		pcall(function()
+			RunService:Set3dRenderingEnabled(true)
+		end)
+		local sg = service("StarterGui")
+		if sg then
+			pcall(function()
+				sg:SetCoreGuiEnabled(Enum.CoreGuiType.All, true)
+			end)
+		end
+		for gui, was in pairs(guiWas) do
+			if gui.Parent then
+				setprop(gui, "Enabled", was)
+			end
+		end
+		for _, p in ipairs(Players:GetPlayers()) do
+			local char = p ~= LocalPlayer and p.Character
+			if char then
+				for _, d in ipairs(char:GetDescendants()) do
+					if d:IsA("BasePart") then
+						setprop(d, "LocalTransparencyModifier", 0)
+					end
+				end
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				if hum then
+					setprop(hum, "DisplayDistanceType", Enum.HumanoidDisplayDistanceType.Viewer)
+					setprop(hum, "HealthDisplayDistance", 100)
+					setprop(hum, "NameDisplayDistance", 100)
+				end
+			end
+		end
+	end
+
+	-- ON button: hide everything and drop the quality again
+	function Perf.hide()
+		Perf.on = true
+		if fpsCap > 0 then
+			setCap(fpsCap)
+		end
+		fflag("DFIntTaskSchedulerTargetFps", fpsCap > 0 and fpsCap or 60)
+		pcall(function()
+			local st = settings()
+			setprop(st.Rendering, "QualityLevel", Enum.QualityLevel.Level01)
+			setprop(st.Rendering, "MeshPartDetailLevel", Enum.MeshPartDetailLevel.Level01)
+			setprop(st.Rendering, "EagerBulkExecution", false)
+		end)
+		pcall(function()
+			local ugs = UserSettings():GetService("UserGameSettings")
+			setprop(ugs, "SavedQualityLevel", Enum.SavedQualitySetting.QualityLevel1)
+			setprop(ugs, "GraphicsQualityLevel", 1)
+			if CFG.StripSound then
+				setprop(ugs, "MasterVolume", 0)
+			end
+		end)
+		if CFG.ThrottlePhysics then
+			pcall(function()
+				local ph = settings().Physics
+				setprop(ph, "AllowSleep", true)
+				setprop(ph, "PhysicsEnvironmentalThrottle", Enum.EnviromentalPhysicsThrottle.Always)
+				setprop(ph, "ThrottleAdjustTime", 0)
+			end)
+		end
+		pcall(function()
+			Lighting.GlobalShadows = false
+			Lighting.FogEnd = 1e10
+			Lighting.FogStart = 1e10
+			Lighting.ShadowSoftness = 0
+			Lighting.Brightness = 1
+		end)
+		setprop(Lighting, "EnvironmentDiffuseScale", 0)
+		setprop(Lighting, "EnvironmentSpecularScale", 0)
+		local tr = workspace:FindFirstChildOfClass("Terrain")
+		if tr then
+			setprop(tr, "Decoration", false)
+			setprop(tr, "WaterWaveSize", 0)
+			setprop(tr, "WaterWaveSpeed", 0)
+			setprop(tr, "WaterReflectance", 0)
+			setprop(tr, "WaterTransparency", 1)
+		end
+		if CFG.StripSound then
+			local ss = service("SoundService")
+			if ss then
+				setprop(ss, "AmbientReverb", Enum.ReverbType.NoReverb)
+				setprop(ss, "DistanceFactor", 1e6)
+				setprop(ss, "RolloffScale", 1e6)
+			end
+		end
+		if Perf.hideGui then
+			Perf.hideGui()
+		end
+		if Perf.hideOthers then
+			Perf.hideOthers()
+		end
+		if CFG.Kill3D then
+			pcall(function()
+				RunService:Set3dRenderingEnabled(false)
+			end)
+		end
+		task.spawn(function()
+			local all = workspace:GetDescendants()
+			for i = 1, #all do
+				pcall(mute, all[i])
+				if i % 1500 == 0 then
+					task.wait()
+				end
+			end
+		end)
+	end
+
+	local rendering3d = true
+	if CFG.Kill3D then
+		rendering3d = not pcall(function()
+			RunService:Set3dRenderingEnabled(false)
+		end)
+	end
+
+	print(("[SlimeFarm] perf: fps=%s, 3d=%s, gui=%s, sound=%s, others=%s")
+		:format(
+			fpsCap > 0 and fpsCap or "uncapped",
+			rendering3d and "on" or "off",
+			CFG.HideGui and "hidden" or "drawn",
+			CFG.StripSound and "stripped" or "kept",
+			CFG.HideOtherPlayers and "hidden" or "drawn"))
+end
+
+local BOSSES = {KingSlime = true, Morten = true}
+
+local SLIMES = {"PinkSlime", "GreenSlime", "BlueSlime", "OrangeSlime"}
+
+local MOBS = {}
+do
+	local seen = {}
+	for id, def in pairs(EnemyConfig.Enemies) do
+		if type(def) == "table" and def.jelly then
+			seen[id] = true
+		end
+	end
+	for _, id in ipairs(SLIMES) do
+		if EnemyConfig.Enemies[id] then
+			seen[id] = true
+		end
+	end
+	for id in pairs(BOSSES) do
+		if EnemyConfig.Enemies[id] then
+			seen[id] = true
+		end
+	end
+	for id in pairs(seen) do
+		table.insert(MOBS, id)
+	end
+	table.sort(MOBS)
+end
+
+local promoteMorten = false
+
+local function priorityOf(enemyId)
+	if enemyId == "Morten" then
+		return promoteMorten and 4 or 0
+	end
+	if enemyId == "PinkSlime" then
+		return 3
+	end
+	if BOSSES[enemyId] then
+		return 1
+	end
+	return 2
+end
+
+local TOP_PRIORITY = 3
+
+local running = true
+local farmOn = true
+local S = nil
+local skipUntil = setmetatable({}, {__mode = "k"})
+local manualUntil = 0
+local lastStatus, lastTarget
+local workAt = -math.huge
+
+local WORK_PATTERNS = {"Casting", "Swing requested", "Drawing bow"}
+
+local function log(status, target)
+	target = target or "None"
+	for _, pattern in ipairs(WORK_PATTERNS) do
+		if status:find(pattern, 1, true) then
+			workAt = os.clock()
+			break
+		end
+	end
+	if status == lastStatus and target == lastTarget then
+		return
+	end
+	lastStatus, lastTarget = status, target
+	if CFG.Verbose then
+		print(("[SlimeFarm] %s | %s"):format(status, target))
+	end
+end
+
+local Ctl = {}
+do
+	local SIGNATURES = {
+		InputController = {"actOnce", "pickupOnce"},
+		AnimationController = {"swingReady", "swingReadyIn"},
+		TargetController = {"pointedPrompt", "harvestTarget"},
+		Aim = {"setTouchPoint", "touchPoint"},
+		BuildController = {"aimedInstance", "aimedBlockPart"},
+		HotbarController = {"itemAt", "selectLoose"},
+		RangedController = {"setHeld", "active"},
+	}
+
+	local liveFound, liveCache
+	env.SlimeFarmRequired = env.SlimeFarmRequired or setmetatable({}, {__mode = "k"})
+	env.SlimeFarmVirtual = env.SlimeFarmVirtual or setmetatable({}, {__mode = "k"})
+
+	local function scanLiveTables()
+		if liveFound then
+			return liveFound
+		end
+		local found = {}
+		local ok, gc = pcall(function()
+			return type(getgc) == "function" and getgc(true) or nil
+		end)
+		if ok and type(gc) == "table" then
+			for _, t in ipairs(gc) do
+				if type(t) == "table" then
+					for name, keys in pairs(SIGNATURES) do
+						local all = true
+						for _, k in ipairs(keys) do
+							if type(rawget(t, k)) ~= "function" then
+								all = false
+								break
+							end
+						end
+						if all then
+							found[name] = found[name] or {}
+							table.insert(found[name], t)
+						end
+					end
+				end
+			end
+		end
+		liveFound = found
+		return found
+	end
+
+	local function liveModule(inst)
+		liveCache = liveCache or {}
+		local name = inst.Name
+		if liveCache[name] then
+			return liveCache[name]
+		end
+		local ok, mod = pcall(require, inst)
+		if not ok or type(mod) ~= "table" then
+			mod = nil
+		end
+		if mod then
+			env.SlimeFarmRequired[mod] = true
+		end
+		local chosen = mod
+		local candidates = SIGNATURES[name] and scanLiveTables()[name]
+		if candidates then
+			for _, c in ipairs(candidates) do
+				if not env.SlimeFarmRequired[c] and not env.SlimeFarmVirtual[c] then
+					chosen = c
+					break
+				end
+			end
+		end
+		if chosen then
+			liveCache[name] = chosen
+		end
+		return chosen
+	end
+
+	local V = {Point = nil, NextSwing = 0, Held = false, Names = {}, Slots = {}}
+	local TOOL_SLOTS = {"Weapon", "Pickaxe", "Axe"}
+	local NUM_KEYS = {
+		Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three,
+		Enum.KeyCode.Four, Enum.KeyCode.Five, Enum.KeyCode.Six,
+		Enum.KeyCode.Seven, Enum.KeyCode.Eight, Enum.KeyCode.Nine,
+	}
+
+	local function sharedModule(name)
+		V.Modules = V.Modules or {}
+		if V.Modules[name] == nil then
+			local ok, res = pcall(require, Shared:FindFirstChild(name))
+			V.Modules[name] = ok and res or false
+		end
+		return V.Modules[name] or nil
+	end
+
+	local function reachLength(origin)
+		local cfg = sharedModule("Config")
+		local grid = sharedModule("Grid")
+		local cells = cfg and cfg.Player and cfg.Player.BuildReachCells or 6
+		local size = grid and grid.CellSize or 3
+		local char = LocalPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		return (root and (root.Position - origin).Magnitude or 0) + cells * size + size
+	end
+
+	local function aimRay()
+		local cam = workspace.CurrentCamera
+		if V.Point and cam then
+			return cam:ViewportPointToRay(V.Point.X, V.Point.Y)
+		end
+		return LocalPlayer:GetMouse().UnitRay
+	end
+
+	local function aimRaycast(water)
+		local ray = aimRay()
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = {LocalPlayer.Character}
+		params.IgnoreWater = not water
+		return workspace:Raycast(ray.Origin, ray.Direction.Unit * reachLength(ray.Origin), params)
+	end
+
+	local function overGui(pt)
+		if not pt then
+			return true
+		end
+		if UserInputService:GetFocusedTextBox() then
+			return true
+		end
+		local inset = GuiService:GetGuiInset()
+		if pt.Y < inset.Y then
+			return true
+		end
+		local ok, objs = pcall(function()
+			return LocalPlayer.PlayerGui:GetGuiObjectsAtPosition(pt.X, pt.Y - inset.Y)
+		end)
+		if not ok then
+			return false
+		end
+		for _, o in ipairs(objs) do
+			if o:IsA("GuiButton") or o.Active then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function mouseButton(down)
+		local pt = V.Point
+		if not pt then
+			return false
+		end
+		if down and overGui(pt) then
+			return false
+		end
+		VirtualInputManager:SendMouseMoveEvent(pt.X, pt.Y, game)
+		VirtualInputManager:SendMouseButtonEvent(pt.X, pt.Y, 0, down, game, 0)
+		return true
+	end
+
+	local function mouseClick()
+		if not mouseButton(true) then
+			return false
+		end
+		mouseButton(false)
+		return true
+	end
+
+	local function tapKey(key)
+		if UserInputService:GetFocusedTextBox() then
+			return false
+		end
+		VirtualInputManager:SendKeyEvent(true, key, false, game)
+		VirtualInputManager:SendKeyEvent(false, key, false, game)
+		return true
+	end
+
+	local function aimedInstance()
+		local hit = aimRaycast(false)
+		if not hit then
+			return nil
+		end
+		local inst = hit.Instance
+		local node = inst
+		while node and node ~= workspace do
+			if node:IsA("BasePart") and node:GetAttribute("CellKey") then
+				local parent = node.Parent
+				while parent and parent:IsA("BasePart") and parent:GetAttribute("CellKey") == node:GetAttribute("CellKey") do
+					node, parent = parent, parent.Parent
+				end
+				return node
+			end
+			node = node.Parent
+		end
+		return inst
+	end
+
+	local function slotFrame(i)
+		local f = V.Slots[i]
+		if f and f.Parent then
+			return f
+		end
+		local bar = LocalPlayer.PlayerGui:FindFirstChild("AboveHotbar")
+		f = bar and bar:FindFirstChild("Slot" .. i, true)
+		V.Slots[i] = f
+		return f
+	end
+
+	local function canonName(text)
+		if type(text) ~= "string" or text == "" then
+			return nil
+		end
+		if V.Names[text] then
+			return V.Names[text]
+		end
+		local palette = sharedModule("Palette")
+		if palette then
+			for id in pairs(WeaponConfig.Weapons) do
+				local ok, disp = pcall(function()
+					return palette.displayName(id)
+				end)
+				if ok and disp == text then
+					V.Names[text] = id
+					return id
+				end
+			end
+		end
+		return (text:gsub("%s+", ""))
+	end
+
+	local VHotbar = {TotalSlots = 9, FirstFreeSlot = 4}
+	function VHotbar.itemAt(i)
+		local f = slotFrame(i)
+		local label = f and f:FindFirstChild("Name")
+		return label and label:IsA("TextLabel") and canonName(label.Text) or nil
+	end
+	function VHotbar.selected()
+		for i = 1, VHotbar.TotalSlots do
+			local f = slotFrame(i)
+			local stroke = f and f:FindFirstChildOfClass("UIStroke")
+			if stroke and stroke.Thickness >= 3 and stroke.Color.R > 0.8 then
+				local id = VHotbar.itemAt(i)
+				return {
+					index = i,
+					kind = i < VHotbar.FirstFreeSlot and "Tool" or (id and "Item" or "Empty"),
+					toolSlot = TOOL_SLOTS[i],
+					itemId = id,
+					count = id and 1 or 0,
+				}
+			end
+		end
+		return {index = 0, kind = "Empty", count = 0}
+	end
+	function VHotbar.select(i)
+		if VHotbar.selected().index ~= i and NUM_KEYS[i] then
+			tapKey(NUM_KEYS[i])
+		end
+	end
+	function VHotbar.selectLoose(id)
+		local sel = VHotbar.selected()
+		if id == nil then
+			if sel.index > 0 and NUM_KEYS[sel.index] then
+				tapKey(NUM_KEYS[sel.index])
+			end
+			return
+		end
+		local base = type(id) == "string" and id:match("^[^@]+") or id
+		for i = 1, VHotbar.TotalSlots do
+			if VHotbar.itemAt(i) == base then
+				VHotbar.select(i)
+				return
+			end
+		end
+	end
+
+	local VAim = {}
+	function VAim.setTouchPoint(pt)
+		V.Point = pt and Vector2.new(pt.X, pt.Y) or nil
+		if V.Point then
+			VirtualInputManager:SendMouseMoveEvent(V.Point.X, V.Point.Y, game)
+		end
+	end
+	function VAim.touchPoint()
+		return V.Point
+	end
+
+	local VBuild = {}
+	VBuild.aimedInstance = aimedInstance
+	VBuild.aimedBlockPart = aimedInstance
+	function VBuild.aimReport()
+		return {}
+	end
+
+	local VAnim = {}
+	function VAnim.swingReady()
+		return os.clock() >= V.NextSwing
+	end
+	function VAnim.swingReadyIn()
+		return math.max(0, V.NextSwing - os.clock())
+	end
+
+	local VInput = {}
+	function VInput.actOnce()
+		if mouseClick() then
+			V.NextSwing = os.clock() + 0.35
+		end
+	end
+
+	local VTarget = {}
+	function VTarget.pointedPrompt()
+		return nil
+	end
+	function VTarget.harvestTarget()
+		return nil
+	end
+
+	local VRanged = {}
+	function VRanged.setHeld(on)
+		on = on and true or false
+		if on == V.Held then
+			return
+		end
+		if on then
+			V.Held = mouseButton(true)
+		else
+			mouseButton(false)
+			V.Held = false
+		end
+	end
+	function VRanged.active()
+		return V.Held
+	end
+
+	for _, t in ipairs({VInput, VAnim, VTarget, VAim, VBuild, VHotbar, VRanged}) do
+		env.SlimeFarmVirtual[t] = true
+	end
+
+	local virtual = {
+		Input = VInput, Animation = VAnim, Target = VTarget,
+		Aim = VAim, Build = VBuild, Hotbar = VHotbar, Ranged = VRanged,
+	}
+
+	local resolved
+	function Ctl.get()
+		if resolved then
+			return resolved
+		end
+		local ok, live = pcall(function()
+			local controllers = LocalPlayer.PlayerScripts.Client.Controllers
+			local want = {
+				Input = "InputController",
+				Animation = "AnimationController",
+				Target = "TargetController",
+				Aim = "Aim",
+				Build = "BuildController",
+				Hotbar = "HotbarController",
+				Ranged = "RangedController",
+			}
+			local out = {}
+			for key, childName in pairs(want) do
+				local child = controllers:FindFirstChild(childName)
+				out[key] = child and liveModule(child)
+				if not out[key] then
+					return nil
+				end
+			end
+			return out
+		end)
+		if ok and live then
+			resolved = live
+			log("Using game controllers")
+		else
+			resolved = virtual
+			log("Using virtual input (do not move the mouse)")
+		end
+		return resolved
+	end
+
+	function Ctl.hotbar()
+		local c = Ctl.get()
+		return c and c.Hotbar or nil
+	end
+end
+
+local Weapon = {}
+do
+	local inventory = {}
+	local equipRemote
+	local nextEquipRequest = 0
+	local equipSkip = {}
+
+	pcall(function()
+		equipRemote = SharedRemotes.get(SharedRemotes.RequestSetEquipment)
+	end)
+
+	pcall(function()
+		local best, bestCount = nil, 0
+		for _, conn in ipairs(getconnections(SharedRemotes.get(SharedRemotes.InventoryChanged).OnClientEvent)) do
+			for _, up in pairs(debug.getupvalues(conn.Function)) do
+				if type(up) == "table" then
+					local count, ok = 0, true
+					for k, v in pairs(up) do
+						if type(k) ~= "string" or type(v) ~= "number" then
+							ok = false
+							break
+						end
+						count = count + 1
+					end
+					if ok and count > bestCount then
+						best, bestCount = up, count
+					end
+				end
+			end
+		end
+		if best then
+			inventory = table.clone(best)
+		end
+	end)
+
+	pcall(function()
+		SharedRemotes.get(SharedRemotes.InventoryChanged).OnClientEvent:Connect(function(items, _, _, _, removed)
+			if type(items) ~= "table" then
+				return
+			end
+			local copy = table.clone(items)
+			if type(removed) == "table" then
+				for k, v in pairs(removed) do
+					copy[k] = math.max(0, (copy[k] or 0) - v)
+				end
+			end
+			inventory = copy
+		end)
+	end)
+
+	local function kindOf(def)
+		if type(def) ~= "table" then
+			return nil
+		end
+		if not def.ranged then
+			return "Sword"
+		end
+		local proj = WeaponConfig.Projectiles and WeaponConfig.Projectiles[def.projectile]
+		return proj and proj.drawSeconds and "Bow" or "Scepter"
+	end
+
+	local function scoreOf(def, itemKey)
+		if type(def) ~= "table" then
+			return 0
+		end
+		local variant = type(itemKey) == "string" and itemKey:match("@([^;]+)")
+		local stats = variant and def[variant:sub(1, 1):lower() .. variant:sub(2)]
+		if type(stats) ~= "table" then
+			stats = def.standard
+		end
+		local score = 1
+		if type(stats) == "table" then
+			local dmg, cd = stats.Damage, stats.AttackCooldown
+			local d = type(dmg) == "table" and ((dmg.min or 0) + (dmg.max or dmg.min or 0)) / 2 or tonumber(dmg) or 1
+			local c = type(cd) == "table" and ((cd.min or 0) + (cd.max or cd.min or 0)) / 2 or tonumber(cd) or 1
+			score = d / math.max(c, 0.05)
+		end
+		if def.ammo then
+			score = score * ((tonumber(inventory[def.ammo]) or 0) <= 0 and 0.01 or 0.99)
+		end
+		return score
+	end
+
+	local function baseId(key)
+		return type(key) == "string" and key:match("^[^@]+") or nil
+	end
+
+	local function bestSlot(hotbar, kind)
+		local slot, best
+		for i = 1, hotbar.TotalSlots or 9 do
+			local key = hotbar.itemAt(i)
+			local id = baseId(key)
+			local def = id and WeaponConfig.Weapons[id]
+			if def and kindOf(def) == kind then
+				local score = scoreOf(def, key)
+				if CFG.PreferWeaponId and id == CFG.PreferWeaponId then
+					score = math.huge
+				end
+				if not best or score > best then
+					slot, best = i, score
+				end
+			end
+		end
+		return slot, best or 0
+	end
+
+	local function bestInventory(kind, skip)
+		local key, best
+		for k, count in pairs(inventory) do
+			local id = baseId(k)
+			local def = id and WeaponConfig.Weapons[id]
+			if type(count) == "number" and count > 0 and def and kindOf(def) == kind and not (skip and skip[k]) then
+				local score = scoreOf(def, k)
+				if CFG.PreferWeaponId and id == CFG.PreferWeaponId then
+					score = math.huge
+				end
+				if not best or score > best or (score == best and k < key) then
+					key, best = k, score
+				end
+			end
+		end
+		return key, best or 0
+	end
+
+	local function requestEquip(kind, haveScore)
+		if not equipRemote or os.clock() < nextEquipRequest then
+			return false
+		end
+		local now = os.clock()
+		local skip = {}
+		for k, until_ in pairs(equipSkip) do
+			if until_ > now then
+				skip[k] = true
+			else
+				equipSkip[k] = nil
+			end
+		end
+		local key, score = bestInventory(kind, skip)
+		if not key or (haveScore and score <= haveScore * 1.05) then
+			return false
+		end
+		nextEquipRequest = now + 2
+		equipSkip[key] = now + 20
+		pcall(function()
+			equipRemote:FireServer("Weapon", key, nil)
+		end)
+		return true
+	end
+
+	function Weapon.items()
+		return inventory
+	end
+
+	function Weapon.ensure(kind)
+		local hotbar = Ctl.hotbar()
+		if not hotbar or not S or os.clock() < (S.NextEquip or 0) then
+			return false, false
+		end
+		local slot, score = bestSlot(hotbar, kind)
+		if requestEquip(kind, slot and score or nil) then
+			S.NextEquip = os.clock() + 0.6
+			return false, true
+		end
+		if not slot then
+			return false, false
+		end
+		local sel = hotbar.selected()
+		if type(sel) == "table" and sel.index == slot then
+			return true, false
+		end
+		hotbar.select(slot)
+		S.NextEquip = os.clock() + 0.4
+		return false, true
+	end
+end
+
+local Enemy = {}
+do
+	local groundCache = setmetatable({}, {__mode = "k"})
+	local sightParams
+
+	function Enemy.resting(part)
+		local pos = part.Position
+		local cached = groundCache[part]
+		if cached and (cached.Position - pos).Magnitude < 1 then
+			return cached.Resting
+		end
+		local resting = true
+		local ok, materials, occupancies = pcall(function()
+			local region = Region3.new(pos - Vector3.new(1, 1, 1), pos + Vector3.new(1, 1, 1)):ExpandToGrid(4)
+			return workspace.Terrain:ReadVoxels(region, 4)
+		end)
+		if ok and materials and occupancies then
+			local solid, total = 0, 0
+			for x = 1, #occupancies do
+				for y = 1, #occupancies[x] do
+					for z = 1, #occupancies[x][y] do
+						total = total + 1
+						local mat = materials[x][y][z]
+						if occupancies[x][y][z] >= 0.99 and mat ~= Enum.Material.Air and mat ~= Enum.Material.Water then
+							solid = solid + 1
+						end
+					end
+				end
+			end
+			resting = total == 0 or solid < total
+		end
+		groundCache[part] = {Position = pos, Resting = resting}
+		return resting
+	end
+
+	function Enemy.valid(part, anyMob)
+		if not part or not part:IsA("BasePart") or not part:IsDescendantOf(workspace)
+			or not CollectionService:HasTag(part, "Enemy") or part.Position.Y < -100 then
+			return false
+		end
+		local id = part:GetAttribute("EnemyId")
+		local def = EnemyConfig.Enemies[id]
+		if not def or part:GetAttribute("Died") ~= nil then
+			return false
+		end
+		local hop = part:GetAttribute("Hop")
+		local hp = part:GetAttribute("Health") or part:GetAttribute("HP")
+		if def.jelly then
+			if type(hop) ~= "number" and not Enemy.resting(part) then
+				return false
+			end
+		elseif part:GetAttribute("Rigged") ~= true and type(hop) ~= "number" and type(hp) ~= "number" then
+			return false
+		end
+		if not anyMob and not table.find(MOBS, id) then
+			return false
+		end
+		return part:GetAttribute("Dead") ~= true and (type(hp) ~= "number" or hp > 0)
+	end
+
+	function Enemy.reachPenalty(from, part)
+		local penalty = math.max(0, math.abs(part.Position.Y - from.Y) - 4)
+		if not sightParams then
+			sightParams = RaycastParams.new()
+			sightParams.FilterType = Enum.RaycastFilterType.Include
+			sightParams.FilterDescendantsInstances = {workspace.Terrain}
+		end
+		local eye = from + Vector3.new(0, 2, 0)
+		if workspace:Raycast(eye, part.Position + Vector3.new(0, 1, 0) - eye, sightParams) then
+			penalty = penalty + 40
+		end
+		return penalty
+	end
+
+	function Enemy.pick(root)
+		local now = os.clock()
+		local best, bestScore, bestPri
+		for _, part in ipairs(CollectionService:GetTagged("Enemy")) do
+			if Enemy.valid(part) and (skipUntil[part] or 0) <= now then
+				local dist = (root.Position - part.Position).Magnitude
+				if dist < CFG.MobRadius then
+					local pri = priorityOf(part:GetAttribute("EnemyId"))
+					local score = dist + Enemy.reachPenalty(root.Position, part)
+					if not best or pri > bestPri or (pri == bestPri and score < bestScore) then
+						best, bestScore, bestPri = part, score, pri
+					end
+				end
+			end
+		end
+		return best
+	end
+
+	function Enemy.nearestInReach(root, current, now)
+		local found, bestDist = nil, ATTACK_RANGE
+		if Enemy.valid(current) and (skipUntil[current] or 0) <= now then
+			local d = (root.Position - Enemy.clampToPart(current, root.Position)).Magnitude
+			if d <= ATTACK_RANGE then
+				found, bestDist = current, d
+			end
+			if priorityOf(current:GetAttribute("EnemyId")) >= TOP_PRIORITY then
+				return found
+			end
+		end
+		for _, part in ipairs(CollectionService:GetTagged("Enemy")) do
+			if Enemy.valid(part) and (skipUntil[part] or 0) <= now then
+				local d = (root.Position - Enemy.clampToPart(part, root.Position)).Magnitude
+				if d <= ATTACK_RANGE and (not found or d + 0.75 < bestDist) then
+					found, bestDist = part, d
+				end
+			end
+		end
+		return found
+	end
+
+	function Enemy.choose(root, inReach)
+		local scanned = Enemy.pick(root)
+		if scanned and priorityOf(scanned:GetAttribute("EnemyId")) >= TOP_PRIORITY then
+			return scanned
+		end
+		return inReach or scanned
+	end
+
+	function Enemy.isActionBoss(part)
+		return part ~= nil and type(part:GetAttribute("Action")) == "string"
+	end
+end
+
+function Enemy.clampToPart(part, from)
+	local size = part.Size
+	if not size or math.max(size.X, size.Y, size.Z) <= 6 then
+		return part.Position
+	end
+	local local_ = part.CFrame:PointToObjectSpace(from)
+	local half = size * 0.45
+	return part.CFrame:PointToWorldSpace(Vector3.new(
+		math.clamp(local_.X, -half.X, half.X),
+		math.clamp(local_.Y, -half.Y, half.Y),
+		math.clamp(local_.Z, -half.Z, half.Z)
+	))
+end
+local clampToPart = Enemy.clampToPart
+
+local FALL_LIMIT = 7
+local BLOCK_SIZE = Vector3.new(2.4, 3, 2.4)
+
+local function walkableHit(hit)
+	return hit ~= nil and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.55
+end
+
+local function steppableHit(hit)
+	return hit ~= nil and hit.Material ~= Enum.Material.Water and hit.Normal ~= nil and hit.Normal.Y >= 0.2
+end
+
+local function walkParams(s)
+	local now = os.clock()
+	if s.WalkParams and s.WalkParamsTarget == s.Target and now < (s.WalkParamsUntil or 0) then
+		return s.WalkParams
+	end
+	local filter = {s.Target}
+	if s.Character and s.Character.GetChildren then
+		for _, c in ipairs(s.Character:GetChildren()) do
+			table.insert(filter, c)
+		end
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = filter
+	params.RespectCanCollide = true
+	s.WalkParams, s.WalkParamsTarget, s.WalkParamsUntil = params, s.Target, now + 2
+	return params
+end
+
+local function bodyCFrame(root)
+	return CFrame.new(root.Position + Vector3.new(0, 1, 0))
+end
+
+local function clearAhead(s, goal)
+	local root = s.Root
+	local delta = goal - root.Position
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+	if flat.Magnitude < 0.05 then
+		return true
+	end
+	local hit = workspace:Blockcast(bodyCFrame(root), BLOCK_SIZE, flat, walkParams(s))
+	return not hit or (hit.Normal ~= nil and hit.Normal.Y >= 0.55)
+end
+
+local function jumpDistance(s)
+	local hum = s.Humanoid
+	local g = tonumber(workspace.Gravity) or 196.2
+	local height
+	if hum.UseJumpPower then
+		height = (tonumber(hum.JumpPower) or 50) ^ 2 / (2 * g)
+	else
+		height = tonumber(hum.JumpHeight) or 7.2
+	end
+	local airtime = 2 * math.sqrt(2 * math.max(height, 0.5) / g)
+	return math.clamp((tonumber(hum.WalkSpeed) or 16) * airtime * 0.75, 0, 12)
+end
+
+local function dropAhead(s, dir)
+	local hum, root = s.Humanoid, s.Root
+	if hum.FloorMaterial == Enum.Material.Air or hum.SeatPart or hum.Jump then
+		return true
+	end
+	local flat = Vector3.new(dir.X, 0, dir.Z)
+	if flat.Magnitude < 0.05 then
+		return true
+	end
+	local offset = hum.HipHeight + root.Size.Y / 2
+	local footY = root.Position.Y - offset
+	local allowed = FALL_LIMIT
+	for _, goal in pairs({s.MoveGoal}) do
+		if goal then
+			allowed = math.max(allowed, math.min(40, footY - (goal.Y - offset) + 3))
+		end
+	end
+	local probe = root.Position + flat.Unit * 3
+	local hit = workspace:Raycast(Vector3.new(probe.X, footY + 8, probe.Z), Vector3.new(0, -(8 + allowed), 0), walkParams(s))
+	return steppableHit(hit) and hit.Position.Y >= footY - allowed
+end
+
+local function obstacleJump(s, goal, now)
+	if not goal or now < (s.NextObstacleJump or 0)
+		or s.Humanoid.FloorMaterial == Enum.Material.Air or s.Humanoid.SeatPart then
+		return
+	end
+	local pos = s.Root.Position
+	local delta = goal - pos
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+	if flat.Magnitude < 0.5 then
+		return
+	end
+	local step = flat.Unit * math.min(flat.Magnitude + 0.5, 3)
+	local params = walkParams(s)
+	if workspace:Raycast(pos - Vector3.new(0, 1.2, 0), step, params)
+		and not workspace:Raycast(pos + Vector3.new(0, 1.5, 0), step, params)
+		and not workspace:Raycast(pos, Vector3.new(0, 3, 0), params) then
+		s.Humanoid.Jump, s.JumpAt = true, os.clock()
+		s.NextObstacleJump = now + 0.8
+		return true
+	end
+end
+
+local function groundContinuous(s, step, allowJump, sideways, goalY)
+	local root = s.Root
+	local params = walkParams(s)
+	local offset = s.Humanoid.HipHeight + root.Size.Y / 2
+	local footY = root.Position.Y - offset
+	local allowed = goalY and math.clamp(footY - goalY + 3, FALL_LIMIT, 40) or FALL_LIMIT
+	local up = 2
+	if allowJump then
+		local hum = s.Humanoid
+		local h = hum.UseJumpPower
+			and (tonumber(hum.JumpPower) or 50) ^ 2 / (2 * (tonumber(workspace.Gravity) or 196.2))
+			or tonumber(hum.JumpHeight) or 7.2
+		up = math.max(5, h + 0.5)
+	end
+	local steps = math.max(2, math.ceil(step.Magnitude / 1.25))
+	local spacing = step.Magnitude / steps
+	local reach = jumpDistance(s)
+	local gapStart
+	local i, limit = 1, steps
+	while i <= limit do
+		local at = root.Position + (sideways or Vector3.zero) + step * (i / steps)
+		local from = Vector3.new(at.X, footY + up + 0.2, at.Z)
+		local hit = workspace:Raycast(from, Vector3.new(0, -(up + allowed + 0.2), 0), params)
+		local ok = steppableHit(hit) and hit.Position.Y >= footY - allowed
+		if not ok and allowJump and hit and hit.Material ~= Enum.Material.Water and hit.Position.Y > footY + 0.5 then
+			ok = true
+		end
+		if ok and gapStart then
+			if hit.Position.Y > footY + 1.5 then
+				return false
+			end
+			gapStart = nil
+		end
+		if ok then
+			footY = hit.Position.Y
+		else
+			gapStart = gapStart or i * spacing
+			if spacing <= 0 or i * spacing - gapStart >= reach then
+				return false
+			end
+			if i == limit then
+				limit = limit + 1
+			end
+		end
+		i = i + 1
+	end
+	return gapStart == nil
+end
+
+local function walkStep(s, goal)
+	local root = s.Root
+	local delta = goal - root.Position
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+	local dist = flat.Magnitude
+	if dist <= 0.5 then
+		return nil
+	end
+	local step = flat.Unit * math.min(dist, 5)
+	local params = walkParams(s)
+	local hit = workspace:Blockcast(bodyCFrame(root), BLOCK_SIZE, step, params)
+	if hit and (not hit.Normal or hit.Normal.Y < 0.55) then
+		if groundContinuous(s, step, true) and obstacleJump(s, goal, os.clock()) then
+			return root.Position + step
+		end
+		return nil
+	end
+	if not groundContinuous(s, step, false) then
+		return nil
+	end
+	return root.Position + step
+end
+
+local function stepUpJump(s, dir)
+	local hum, root = s.Humanoid, s.Root
+	if hum.FloorMaterial == Enum.Material.Air or hum.SeatPart then
+		return false
+	end
+	local now = os.clock()
+	if now < (s.NextStepJump or 0) then
+		return false
+	end
+	local flat = Vector3.new(dir.X, 0, dir.Z)
+	if flat.Magnitude < 0.05 then
+		return false
+	end
+	local unit = flat.Unit
+	local footY = root.Position.Y - (hum.HipHeight + root.Size.Y / 2)
+	local params = walkParams(s)
+	local wall = workspace:Raycast(Vector3.new(root.Position.X, footY + 0.7, root.Position.Z), unit * 2.5, params)
+	if not wall or not wall.Normal or wall.Normal.Y >= 0.55 then
+		return false
+	end
+	local beyond = wall.Position + unit * 0.6
+	local top = workspace:Raycast(Vector3.new(beyond.X, footY + 8, beyond.Z), Vector3.new(0, -8, 0), params)
+	if not walkableHit(top) then
+		return false
+	end
+	local rise = top.Position.Y - footY
+	if rise < 0.6 or rise > 7 then
+		return false
+	end
+	if workspace:Raycast(root.Position, Vector3.new(0, 4 + rise, 0), params) then
+		return false
+	end
+	hum.Jump = true
+	s.NextStepJump = now + 0.4
+	return true
+end
+
+local function ledgeCheck(s, dir)
+	local hum, root = s.Humanoid, s.Root
+	if hum.FloorMaterial == Enum.Material.Air then
+		return "walk"
+	end
+	local unit = Vector3.new(dir.X, 0, dir.Z).Unit
+	local footY = root.Position.Y - (hum.HipHeight + root.Size.Y / 2)
+	local params = walkParams(s)
+	local far = 1.2 + jumpDistance(s)
+	local landing
+	for d = 3.5, far, 0.75 do
+		local at = root.Position + unit * d
+		local hit = workspace:Raycast(Vector3.new(at.X, footY + 3, at.Z), Vector3.new(0, -6, 0), params)
+		if steppableHit(hit) and hit.Position.Y <= footY + 1.5 then
+			landing = d
+			break
+		end
+	end
+	if not landing or not clearAhead(s, root.Position + unit * landing) then
+		return "stop"
+	end
+	local near = root.Position + unit * 1.2
+	local hit = workspace:Raycast(Vector3.new(near.X, footY + 1, near.Z), Vector3.new(0, -3, 0), params)
+	return steppableHit(hit) and "walk" or "jump"
+end
+
+local function clearFacing(s)
+	local f = s.WalkFacing
+	if not f then
+		return
+	end
+	s.WalkFacing = nil
+	f.Orientation:Destroy()
+	f.Attachment:Destroy()
+	s.Humanoid.AutoRotate = f.WasAutoRotate
+end
+
+local function faceTarget(s)
+	local root = s.Root
+	local delta = s.Target.Position - root.Position
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+	if flat.Magnitude < 0.1 then
+		return
+	end
+	local f = s.WalkFacing
+	if not f then
+		local att = Instance.new("Attachment")
+		att.Name = "SlimeFarmFacing"
+		att.Parent = root
+		local ori = Instance.new("AlignOrientation")
+		ori.Name = "SlimeFarmFacing"
+		ori.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		ori.Attachment0 = att
+		ori.MaxTorque = 10000
+		ori.Responsiveness = 10
+		ori.CFrame = CFrame.lookAt(Vector3.zero, flat)
+		ori.Parent = root
+		s.WalkFacing = {Attachment = att, Orientation = ori, WasAutoRotate = s.Humanoid.AutoRotate}
+		s.Humanoid.AutoRotate = false
+	else
+		f.Orientation.CFrame = CFrame.lookAt(Vector3.zero, flat)
+	end
+end
+
+local function stopMove(s, _, noHalt)
+	clearFacing(s)
+	s.MoveGoal, s.DirectWalk = nil, nil
+	s.WalkProbePosition, s.WalkProbeAt, s.DirectRetryAt = nil, nil, nil
+	s.MobRetreating = nil
+	s.SpacingBlockedAt = nil
+	s.Unwedge, s.WedgeSince, s.SlideSide = nil, nil, nil
+	if not noHalt and s.Humanoid.Parent and s.Root.Parent then
+		s.Humanoid:Move(Vector3.zero, false)
+	end
+end
+
+local function releaseHold(s)
+	local c = Ctl.get()
+	if s and s.RangedHeld and c and c.Ranged then
+		pcall(c.Ranged.setHeld, false)
+	end
+	if s then
+		s.RangedHeld, s.BowDrawAt = nil, nil
+	end
+end
+
+local function releaseAim(s)
+	if s.AimCaptured then
+		if s.AimOwner.touchPoint() == s.AimLast then
+			s.AimOwner.setTouchPoint(s.AimBefore, true)
+		end
+		s.AimCaptured, s.AimOwner = nil, nil
+	end
+end
+
+local function setAim(s, aimCtl, viewportPoint)
+	if not s.AimCaptured then
+		s.AimBefore = aimCtl.touchPoint()
+		s.AimOwner, s.AimCaptured = aimCtl, true
+	end
+	s.AimLast = Vector2.new(viewportPoint.X, viewportPoint.Y)
+	aimCtl.setTouchPoint(s.AimLast, true)
+end
+
+local function reachLimits(s)
+	local kind = s.WeaponKind
+	if s.RangedLimits and kind and kind ~= "Sword" then
+		return {
+			Ranged = true,
+			Reach = s.RangedLimits.Reach,
+			Engage = s.RangedLimits.Engage,
+			Dodge = s.RangedLimits.Dodge,
+		}
+	end
+	if kind and kind ~= "Sword" then
+		local scepter = kind == "Scepter"
+		local reach = scepter and CFG.ScepterDistance or 40
+		local engage = math.max(scepter and 4 or 6, reach - (scepter and 2 or 3))
+		local dodge = scepter and CFG.ScepterDodge or 18
+		return {Ranged = true, Reach = reach, Engage = engage, Dodge = math.max(1.5, math.min(dodge, engage - 2))}
+	end
+	local engage = math.clamp(WALK_MOB_DISTANCE, 1.5, math.max(1.5, ATTACK_RANGE - 0.3))
+	return {
+		Ranged = false,
+		Reach = ATTACK_RANGE,
+		Engage = engage,
+		Dodge = math.min(DODGE_DISTANCE, engage - 0.3),
+	}
+end
+
+local function lineOfSight(s, target)
+	local from = s.Root.Position + Vector3.new(0, 1.5, 0)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local parent = target.Parent
+	params.FilterDescendantsInstances = {
+		s.Character,
+		target,
+		parent and parent.IsA and parent:IsA("Model") and parent or target,
+		workspace:FindFirstChild("EnemyViews") or target,
+	}
+	params.RespectCanCollide = true
+	return workspace:Raycast(from, target.Position - from, params) == nil
+end
+
+local function sideGoal(s, target)
+	local targetPos = target.Position
+	if not s.SideOffset then
+		local away = s.Root.Position - targetPos
+		local flat = Vector3.new(away.X, 0, away.Z)
+		if flat.Magnitude < 0.01 then
+			flat = Vector3.new(1, 0, 0)
+		end
+
+		local dist = math.clamp(WALK_MOB_DISTANCE, 1.5, math.max(1.5, ATTACK_RANGE - 0.3))
+		if s.WeaponKind and s.WeaponKind ~= "Sword" then
+			dist = reachLimits(s).Engage
+		end
+		if target.Size then
+			dist = dist + math.max(0, math.max(target.Size.X, target.Size.Z) / 2 - 1.5)
+		end
+		s.SideOffset = flat.Unit * dist
+		s.SideChosen = nil
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	local parent = target.Parent
+	params.FilterDescendantsInstances = {s.Character, parent and parent:IsA("Model") and parent or target}
+
+	if not s.SideChosen then
+		s.SideChosen = true
+		local mag = s.SideOffset.Magnitude
+		local unit = s.SideOffset.Unit
+		local bestDir, bestCost
+		for _, deg in ipairs({0, 45, -45, 90, -90, 135, -135, 180}) do
+			local r = math.rad(deg)
+			local dir = Vector3.new(
+				unit.X * math.cos(r) - unit.Z * math.sin(r),
+				0,
+				unit.X * math.sin(r) + unit.Z * math.cos(r)
+			)
+			local spot = targetPos + dir * mag
+			local hit = workspace:Raycast(spot + Vector3.new(0, 12, 0), Vector3.new(0, -80, 0), params)
+			if walkableHit(hit) then
+				local cost = math.abs(deg) / 45
+				for _, other in ipairs(s.Crowd or {}) do
+					local gap = Vector3.new(other.X - spot.X, 0, other.Z - spot.Z).Magnitude
+					if gap < 10 then
+						cost = cost + (10 - gap) * 0.6
+					end
+				end
+				if not bestCost or cost < bestCost then
+					bestDir, bestCost = dir, cost
+				end
+			end
+		end
+		if bestDir then
+			s.SideOffset = bestDir * mag
+		end
+	end
+
+	local spot = targetPos + s.SideOffset
+	local hit = workspace:Raycast(spot + Vector3.new(0, 12, 0), Vector3.new(0, -80, 0), params)
+	if not walkableHit(hit) then
+		return targetPos, nil
+	end
+	local offset = s.Humanoid.HipHeight + s.Root.Size.Y / 2
+	local goal = hit.Position + Vector3.new(0, offset, 0)
+	if math.abs(goal.Y - clampToPart(target, goal).Y) > math.max(5, reachLimits(s).Reach) then
+		return targetPos, nil
+	end
+	return targetPos, goal
+end
+
+local function walkStalled(s, now)
+	local pos = s.Root.Position
+	local probe = s.WalkProbePosition
+	local goal = s.MoveGoal
+	if not goal or not probe or s.Humanoid.FloorMaterial == Enum.Material.Air
+		or (pos - goal).Magnitude <= 1.5 or (pos - probe).Magnitude >= 0.18 then
+		s.WalkProbePosition, s.WalkProbeAt = pos, now
+		return false
+	end
+	return now - s.WalkProbeAt >= 0.75
+end
+
+local function travel(s, goal, now)
+	if CFG.MovementMode == "CFrame" and s.Root then
+		pcall(function()
+			s.Root.CFrame = CFrame.new(goal + Vector3.new(0, 0.5, 0))
+		end)
+		if not s.Arrived then
+			stopMove(s)
+			s.Arrived = true
+		end
+		return true
+	end
+	if (s.Root.Position - goal).Magnitude <= 1.5 then
+		if not s.Arrived then
+			stopMove(s)
+			s.Arrived = true
+		end
+		return true
+	end
+	s.Arrived = false
+	if walkStalled(s, now) then
+		stopMove(s)
+		s.DirectRetryAt = now + CFG.RepathInterval
+	end
+	local step
+	if not s.Humanoid.SeatPart and s.Humanoid.FloorMaterial ~= Enum.Material.Air
+		and (s.MobRouteAttempts or 0) == 0 and now >= (s.DirectRetryAt or 0) then
+		step = walkStep(s, goal)
+	end
+	if step then
+		if not s.DirectWalk then
+			stopMove(s)
+		end
+		s.DirectWalk, s.MoveGoal, s.PathFailures = true, step, 0
+		return false
+	elseif s.DirectWalk then
+		stopMove(s)
+	end
+
+	s.PathFailures = (s.PathFailures or 0) + 1
+	return false
+end
+
+local function slide(s, dir)
+	local root = s.Root
+	local hit = workspace:Blockcast(bodyCFrame(root), BLOCK_SIZE, dir * 1.6, walkParams(s))
+	if not hit or not hit.Normal or hit.Normal.Y >= 0.55 then
+		s.SlideSide = nil
+		return dir
+	end
+	local goal = s.MoveGoal
+	if goal and hit.Distance then
+		local toGoal = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z).Magnitude
+		if hit.Distance >= toGoal - 0.3 then
+			s.SlideSide = nil
+			return dir
+		end
+	end
+	local normal = Vector3.new(hit.Normal.X, 0, hit.Normal.Z)
+	if normal.Magnitude < 0.05 then
+		return dir
+	end
+	normal = normal.Unit
+	local into = dir:Dot(normal)
+	if into >= 0 then
+		return dir
+	end
+	local along = dir - normal * into
+	local tangent = Vector3.new(-normal.Z, 0, normal.X)
+	if along.Magnitude < 0.25 then
+		s.SlideSide = s.SlideSide or 1
+		along = tangent * s.SlideSide
+	else
+		s.SlideSide = along:Dot(tangent) >= 0 and 1 or -1
+	end
+	return (along.Unit + normal * 0.15).Unit
+end
+
+local function wedge(s, dir, now)
+	local hum, root = s.Humanoid, s.Root
+	local un = s.Unwedge
+	if un then
+		if now < un.Until then
+			return un.Direction
+		end
+		s.Unwedge = nil
+		s.MoveGoal, s.DirectWalk = nil, nil
+		s.DirectRetryAt = now + 0.6
+		return nil
+	end
+	local vel = root.AssemblyLinearVelocity
+	if not vel then
+		return dir
+	end
+	local speed = Vector3.new(vel.X, 0, vel.Z).Magnitude
+	if hum.FloorMaterial == Enum.Material.Air or s.MobRetreating or speed > 2 or dir.Magnitude < 0.5 then
+		s.WedgeSince = nil
+		return dir
+	end
+	s.WedgeSince = s.WedgeSince or now
+	if now - s.WedgeSince < 0.55 then
+		return dir
+	end
+	s.WedgeSince = nil
+	s.WedgeCount = (s.WedgeCount or 0) + 1
+	local r = math.rad(s.WedgeCount % 2 == 0 and 50 or -50)
+	local back = dir * -1
+	local turned = Vector3.new(
+		back.X * math.cos(r) - back.Z * math.sin(r),
+		0,
+		back.X * math.sin(r) + back.Z * math.cos(r)
+	)
+	s.Unwedge = {Direction = turned.Unit, Until = now + 0.4}
+	hum.Jump, s.JumpAt = true, now
+	return s.Unwedge.Direction
+end
+
+local function applyMove(s)
+	if s.Paused then
+		return
+	end
+	local now = os.clock()
+	if s.Unwedge then
+		local dir = wedge(s, Vector3.zero, now)
+		if dir then
+			s.Humanoid:Move(dir, false)
+			return
+		end
+	end
+	local goal = s.MoveGoal
+	if not goal then
+		return
+	end
+	local delta = goal - s.Root.Position
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+	local dir
+	if s.MobRetreating then
+		local mag = flat.Magnitude
+		dir = mag > 0.1 and flat.Unit * math.min(1, mag / 1.5) or Vector3.zero
+	elseif flat.Magnitude > 0.5 then
+		dir = flat.Unit
+		local avoid = s.AvoidPoints
+		if avoid then
+			local pos = s.Root.Position
+			local push = Vector3.zero
+			for _, p in ipairs(avoid) do
+				local away = Vector3.new(pos.X - p.X, 0, pos.Z - p.Z)
+				local mag = away.Magnitude
+				if mag > 0.05 and mag < 6 and away:Dot(dir) < mag * 0.3 then
+					push = push + away.Unit * ((6 - mag) / 6)
+				end
+			end
+			if push.Magnitude > 0.05 then
+				local blended = dir + push * 1.2
+				if blended.Magnitude > 0.05 then
+					dir = blended.Unit
+				end
+			end
+		end
+	end
+	if not dir then
+		return
+	end
+	if dir.Magnitude > 0.05 then
+		if not stepUpJump(s, dir) then
+			dir = slide(s, dir)
+		end
+		local w = wedge(s, dir, now)
+		if not w then
+			s.Humanoid:Move(Vector3.zero, false)
+			return
+		end
+		if w ~= dir then
+			s.Humanoid:Move(w, false)
+			return
+		end
+	end
+	local ledge = dir.Magnitude > 0 and not dropAhead(s, dir) and ledgeCheck(s, dir)
+	if ledge == "jump" then
+		s.Humanoid.Jump = true
+	elseif ledge == "stop" then
+		s.Humanoid:Move(Vector3.zero, false)
+		s.MoveGoal, s.DirectWalk = nil, nil
+		s.DirectRetryAt = now + 1
+		s.PathFailures = (s.PathFailures or 0) + 1
+		return
+	end
+	if s.JumpAt and now - s.JumpAt < 0.25 then
+		s.Humanoid.Jump = true
+	end
+	s.Humanoid:Move(dir, false)
+end
+
+local function sampleThreats(s, others, now)
+	local list = {s.Target}
+	for _, o in ipairs(others or {}) do
+		table.insert(list, o)
+	end
+	local positions, drift = {}, {}
+	local dt = now - (s.ThreatSampleAt or now)
+	for _, part in ipairs(list) do
+		local pos = part.Position
+		positions[part] = pos
+		local prev = s.ThreatPositions and s.ThreatPositions[part]
+		if prev and dt > 0 and dt <= 0.4 then
+			local move = pos - prev
+			local flat = Vector3.new(move.X, 0, move.Z)
+			if flat.Magnitude > 0.02 and flat.Magnitude / dt <= 40 then
+				drift[part] = flat.Unit * math.min(6, flat.Magnitude / dt * 0.35)
+			end
+		end
+	end
+	s.ThreatPositions, s.ThreatSampleAt = positions, now
+	return list, drift
+end
+
+local function closestGap(from, threats, drift)
+	local best, bestDist = Vector3.zero, math.huge
+	for _, part in ipairs(threats) do
+		local away = from - clampToPart(part, from)
+		local d = drift[part]
+		if d then
+			local t = math.clamp(away:Dot(d) / d:Dot(d), 0, 1)
+			away = away - d * t
+		end
+		local mag = away.Magnitude
+		if mag < bestDist then
+			best, bestDist = away, mag
+		end
+	end
+	return best, bestDist
+end
+
+local function backstep(s, others, now)
+	local hum = s.Humanoid
+	if not CFG.AutoBackstep or hum.SeatPart or hum.FloorMaterial == Enum.Material.Air then
+		if s.MobRetreating then
+			stopMove(s)
+		end
+		s.ThreatPositions, s.ThreatSampleAt = nil, nil
+		return false
+	end
+	local pos = s.Root.Position
+	local threats, drift = sampleThreats(s, others, now)
+	local awayAll = closestGap(pos, threats, drift)
+	local limits = reachLimits(s)
+	local Reach, Engage, Dodge = limits.Reach, limits.Engage, limits.Dodge
+	local crowdLimit = WALK_COMBAT_DISTANCE
+
+	local rest = {}
+	for _, part in ipairs(threats) do
+		if part ~= s.Target then
+			table.insert(rest, part)
+		end
+	end
+	local _, targetGap = closestGap(pos, {s.Target}, drift)
+	local _, crowdGap = closestGap(pos, rest, drift)
+	local dist = (pos - clampToPart(s.Target, pos)).Magnitude
+
+	if now < (s.SpacingRetryAt or 0) then
+		return dist <= Reach
+	end
+
+	local tooClose = targetGap < (s.MobRetreating and Engage or Dodge)
+	local crowded = dist <= Reach + 0.5 and crowdGap < (s.MobRetreating and crowdLimit or crowdLimit - 0.35)
+
+	if not tooClose and not crowded then
+		if s.MobRetreating then
+			stopMove(s)
+		end
+		if dist <= Reach and (not limits.Ranged or lineOfSight(s, s.Target)) then
+			if s.MoveGoal and now >= (s.AimStepUntil or 0) then
+				stopMove(s)
+			end
+			return true
+		end
+		return false
+	end
+
+	if not s.MobRetreating then
+		stopMove(s)
+		s.MobHolding = false
+		s.MobRetreating = true
+	end
+
+	local flat = Vector3.new(awayAll.X, 0, awayAll.Z)
+	if flat.Magnitude < 0.05 then
+		local look = s.Root.CFrame.LookVector
+		flat = Vector3.new(-look.X, 0, -look.Z)
+		if flat.Magnitude < 0.05 then
+			flat = Vector3.new(1, 0, 0)
+		end
+	end
+	local unit = flat.Unit
+	local side = Vector3.new(-unit.Z, 0, unit.X)
+	local want = math.max(0.55, crowded and crowdLimit - crowdGap or Engage - targetGap)
+
+	local bestGoal, bestScore
+	for _, dir in ipairs({unit, (unit + side).Unit, (unit - side).Unit, side, side * -1}) do
+		local spot = pos + dir * math.min(want, 5)
+		local _, newTargetGap = closestGap(spot, {s.Target}, drift)
+		local _, newCrowdGap = closestGap(spot, rest, drift)
+		local stillInReach = (spot - clampToPart(s.Target, spot)).Magnitude <= Reach
+		local better = (newTargetGap > targetGap and tooClose)
+			or (newCrowdGap > crowdGap and crowded and stillInReach)
+		if better then
+			local score = (stillInReach and 10 or 0)
+				+ math.min(newTargetGap, Engage)
+				+ math.min(newCrowdGap, crowdLimit + 2)
+			if not bestScore or score > bestScore then
+				local step = walkStep(s, spot)
+				if step then
+					bestGoal, bestScore = step, score
+				end
+			end
+		end
+	end
+
+	if not bestGoal and not tooClose then
+		if s.MoveGoal then
+			stopMove(s)
+		end
+		s.MobRetreating, s.SpacingBlockedAt = false, nil
+		return dist <= Reach
+	end
+
+	s.MoveGoal = bestGoal
+	if not s.MoveGoal then
+		hum:Move(Vector3.zero, false)
+		s.SpacingBlockedAt = s.SpacingBlockedAt or now
+		if now - s.SpacingBlockedAt >= 0.75 then
+			stopMove(s)
+			s.SpacingBlockedAt, s.SpacingRetryAt = nil, now + 1
+			s.DirectRetryAt = now + 1
+			return true
+		end
+	else
+		s.SpacingBlockedAt = nil
+	end
+	return true
+end
+
+local markSeen = setmetatable({}, {__mode = "k"})
+
+local function bossHazards(target, now)
+	local out = {}
+	local parent = target.Parent
+	if not parent then
+		return out
+	end
+	for _, child in ipairs(parent:GetChildren()) do
+		if child.Name == "SpikeMark" and child:IsA("BasePart") then
+			markSeen[child] = markSeen[child] or now
+			if now - markSeen[child] <= 1.3 then
+				table.insert(out, {
+					Position = child.Position,
+					Radius = math.max(child.Size.Y, child.Size.Z) / 2 + 1.8,
+				})
+			end
+		end
+	end
+	return out
+end
+
+local function spikeStep(s, now)
+	local target, root = s.Target, s.Root
+	if not Enemy.isActionBoss(target) then
+		return false
+	end
+	local hazards = bossHazards(target, now)
+	local function clearance(pos)
+		local best = math.huge
+		for _, h in ipairs(hazards) do
+			local flat = Vector3.new(pos.X - h.Position.X, 0, pos.Z - h.Position.Z)
+			best = math.min(best, flat.Magnitude - h.Radius)
+		end
+		return best
+	end
+	if #hazards == 0 or clearance(root.Position) >= 0 then
+		if s.SpikeDodging then
+			s.SpikeDodging = nil
+			stopMove(s)
+		end
+		return false
+	end
+	local Engage = reachLimits(s).Engage
+	local bestGoal, bestCost
+	for i = 0, 7 do
+		local a = i * math.pi / 4
+		local dir = Vector3.new(math.cos(a), 0, math.sin(a))
+		for _, d in ipairs({3, 5, 7}) do
+			local spot = root.Position + dir * d
+			if clearance(spot) >= 0 then
+				local gap = (spot - clampToPart(target, spot)).Magnitude
+				local cost = d + math.abs(gap - Engage) * 0.5
+				if not bestCost or cost < bestCost then
+					local step = walkStep(s, spot)
+					if step then
+						bestGoal, bestCost = step, cost
+					end
+				end
+			end
+		end
+	end
+	if not bestGoal then
+		return false
+	end
+	s.SpikeDodging = true
+	s.MoveGoal = bestGoal
+	return true
+end
+
+local Aim = {}
+do
+	local history = setmetatable({}, {__mode = "k"})
+	local ballistics
+
+	function Aim.targetVelocity(part, now)
+		local samples = history[part]
+		if not samples then
+			samples = {}
+			history[part] = samples
+		end
+		local pos = part.Position
+		local last = samples[#samples]
+		if not last or (last.P - pos).Magnitude > 0.01 or now - last.T > 0.2 then
+			table.insert(samples, {P = pos, T = now})
+			if #samples > 16 then
+				table.remove(samples, 1)
+			end
+		end
+		local ref
+		for i = #samples, 1, -1 do
+			if now - samples[i].T > 0.5 then
+				break
+			end
+			ref = samples[i]
+		end
+		if not ref or now - ref.T < 0.08 then
+			return Vector3.zero
+		end
+		local v = (pos - ref.P) / (now - ref.T)
+		local flat = Vector3.new(v.X, 0, v.Z)
+		if flat.Magnitude > 40 then
+			flat = flat.Unit * 40
+		end
+		return flat
+	end
+
+	function Aim.shotOrigin(s, projectile)
+		local char, root = s.Character, s.Root
+		if (projectile and projectile.drawSeconds) or not char or not char.FindFirstChild then
+			return root.Position
+		end
+		local held = char:FindFirstChild("HeldTool")
+		local att = held and held:FindFirstChild(WeaponConfig.ShotOriginAttachment or "ShotOrigin", true)
+		if att and att:IsA("Attachment") then
+			return att.WorldPosition
+		end
+		local handle = held and held:FindFirstChild("Handle", true)
+		if handle and handle:IsA("BasePart") then
+			return handle.Position
+		end
+		local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+		if hand and hand:IsA("BasePart") then
+			return hand.Position
+		end
+		return root.Position + Vector3.new(0, 1.5, 0)
+	end
+
+	function Aim.shotFilters()
+		local blockers = RaycastParams.new()
+		local hittable = RaycastParams.new()
+		blockers.FilterType = Enum.RaycastFilterType.Exclude
+		blockers.RespectCanCollide, blockers.IgnoreWater = true, true
+		hittable.FilterType = Enum.RaycastFilterType.Include
+		local exclude, include = {}, {}
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p.Character then
+				table.insert(exclude, p.Character)
+				if p ~= LocalPlayer then
+					table.insert(include, p.Character)
+				end
+			end
+		end
+		for _, e in ipairs(CollectionService:GetTagged("Enemy")) do
+			table.insert(exclude, e)
+			table.insert(include, e)
+		end
+		local arrows = workspace:FindFirstChild("StuckArrows")
+		if arrows then
+			table.insert(exclude, arrows)
+		end
+		blockers.FilterDescendantsInstances = exclude
+		hittable.FilterDescendantsInstances = include
+		return blockers, hittable
+	end
+
+	function Aim.shotDirection(delta, speed, gravity)
+		if gravity > 0 then
+			if ballistics == nil then
+				local ok, mod = pcall(function()
+					return require(ReplicatedStorage.Shared.Ballistics)
+				end)
+				ballistics = (ok and type(mod) == "table" and type(mod.aimDirection) == "function") and mod or false
+			end
+			if ballistics then
+				local ok, dir = pcall(ballistics.aimDirection, delta, speed, gravity)
+				if ok and typeof(dir) == "Vector3" then
+					return dir
+				end
+			end
+			local flat = Vector3.new(delta.X, 0, delta.Z)
+			if flat.Magnitude > 0.001 then
+				return (flat.Unit + Vector3.new(0, 1, 0)).Unit
+			end
+		end
+		return delta.Magnitude > 0.001 and delta.Unit or nil
+	end
+
+	function Aim.gameShotPoint(cam, viewportPoint, headPos, range, blockers, hittable)
+		local ray = cam:ViewportPointToRay(viewportPoint.X, viewportPoint.Y)
+		local unit = ray.Direction.Unit
+		local from = ray.Origin + unit * math.max((headPos - ray.Origin):Dot(unit), 0)
+		local a = workspace:Raycast(from, unit * range, blockers)
+		local b = workspace:Raycast(from, unit * range, hittable)
+		local d = a and a.Distance or 100
+		if b and b.Distance < (a and a.Distance or math.huge) then
+			d = b.Distance
+		end
+		return from + unit * d
+	end
+
+	function Aim.shotMiss(origin, dir, speed, gravity, targetPos, targetVel, blockers)
+		local span = (targetPos - origin).Magnitude / math.max(speed, 1) * 1.6 + 0.1
+		local best, bestT = math.huge, 0
+		for i = 0, 24 do
+			local t = span * i / 24
+			local at = origin + dir * (speed * t) - Vector3.new(0, 0.5 * gravity * t * t, 0)
+			local gap = (at - (targetPos + targetVel * t)).Magnitude
+			if gap < best then
+				best, bestT = gap, t
+			end
+		end
+		local closest = origin + dir * (speed * bestT) - Vector3.new(0, 0.5 * gravity * bestT * bestT, 0)
+		local seg = closest - origin
+		if seg.Magnitude > 1 then
+			local hit = workspace:Raycast(origin, seg, blockers)
+			if hit and hit.Distance < seg.Magnitude - 1 then
+				return math.huge
+			end
+		end
+		return best
+	end
+
+	function Aim.rangedAimPoint(s, target, projectile, power, basePos, now)
+		local cam = workspace.CurrentCamera
+		if not cam or not cam.ViewportPointToRay or not projectile then
+			return nil
+		end
+		local char = s.Character
+		local head = char and char.FindFirstChild and char:FindFirstChild("Head")
+		if not head then
+			return nil
+		end
+		local origin = Aim.shotOrigin(s, projectile)
+		local gravity = tonumber(projectile.gravity) or 0
+		local speedBase = tonumber(projectile.speedMax) or 100
+		local ok, v = pcall(WeaponConfig.launchSpeed, projectile, 1)
+		if ok and type(v) == "number" and v > 0 then
+			speedBase = v
+		end
+		local speed = speedBase
+		local ok2, v2 = pcall(WeaponConfig.launchSpeed, projectile, power or 1)
+		if ok2 and type(v2) == "number" and v2 > 0 then
+			speed = v2
+		end
+		local range = tonumber(projectile.rangeStuds) or 100
+		local vel = Aim.targetVelocity(target, now)
+
+		local lead = basePos
+		for _ = 1, 3 do
+			local t = (lead - origin).Magnitude / math.max(speed, 1)
+			lead = basePos + vel * math.min(t, 1.5)
+		end
+
+		local blockers, hittable = Aim.shotFilters()
+		local candidates = {lead, basePos, target.Position}
+		local delta = lead - origin
+		if delta.Magnitude > 0.1 then
+			local hit = workspace:Raycast(origin, delta.Unit * range, blockers)
+			table.insert(candidates, hit and hit.Position or origin + delta.Unit * range)
+		end
+		local below = workspace:Raycast(lead + Vector3.new(0, 2, 0), Vector3.new(0, -30, 0), blockers)
+		if below then
+			table.insert(candidates, below.Position)
+		end
+
+		local bestPoint, bestMiss
+		for _, world in ipairs(candidates) do
+			local vp = cam:WorldToViewportPoint(world)
+			if vp.Z > 0 then
+				local shotPoint = Aim.gameShotPoint(cam, vp, head.Position, range, blockers, hittable)
+				local dir = Aim.shotDirection(shotPoint - origin, speedBase, gravity)
+				if dir then
+					local miss = Aim.shotMiss(origin, dir, speed, gravity, basePos, vel, blockers)
+					if not bestMiss or miss < bestMiss then
+						bestPoint, bestMiss = vp, miss
+					end
+				end
+			end
+		end
+		s.AimMiss = bestMiss
+		return bestPoint, bestMiss
+	end
+end
+
+local Camera = {}
+do
+	local held = false
+
+	function Camera.release()
+		if not held then
+			return
+		end
+		held = false
+		local cam = workspace.CurrentCamera
+		if cam then
+			cam.CameraType = Enum.CameraType.Custom
+		end
+	end
+
+	function Camera.lookAt(s, worldPos)
+		if not CFG.AutoCamera then
+			return
+		end
+		local cam = workspace.CurrentCamera
+		if not cam then
+			return
+		end
+		local head = s.Root.Position + Vector3.new(0, 2, 0)
+		local to = worldPos - head
+		if to.Magnitude < 0.5 then
+			return
+		end
+		local dir = to.Unit
+		local vp = cam:WorldToViewportPoint(worldPos)
+		local onScreen = vp.Z > 0
+			and vp.X > 0 and vp.X < cam.ViewportSize.X
+			and vp.Y > 0 and vp.Y < cam.ViewportSize.Y
+		if onScreen and held == false then
+			return
+		end
+		if onScreen and (cam.CFrame.LookVector:Dot(dir) > 0.82) then
+			return
+		end
+		held = true
+		cam.CameraType = Enum.CameraType.Scriptable
+		local back = math.clamp(to.Magnitude * 0.45, 8, 18)
+		cam.CFrame = CFrame.lookAt(head - dir * back + Vector3.new(0, back * 0.35, 0), worldPos)
+	end
+end
+
+local function meleeAimed(s, ctl, target)
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return false
+	end
+	local pos = target.Position
+	local tries = {pos, pos + Vector3.new(0, target.Size.Y * 0.4, 0), clampToPart(target, s.Root.Position)}
+	for _, world in ipairs(tries) do
+		local vp = cam:WorldToViewportPoint(world)
+		if vp.Z > 0 then
+			setAim(s, ctl.Aim, vp)
+			local aimed = ctl.Build.aimedInstance()
+			if aimed == target then
+				return true
+			end
+			if aimed and typeof(aimed) == "Instance" and Enemy.valid(aimed)
+				and (skipUntil[aimed] or 0) <= os.clock()
+				and (s.Root.Position - clampToPart(aimed, s.Root.Position)).Magnitude <= ATTACK_RANGE then
+				return false, aimed
+			end
+		end
+	end
+	return false
+end
+
+local function dropTarget(s, target, now, cooldown, status)
+	skipUntil[target] = now + cooldown
+	releaseHold(s)
+	if s.MobRetreating then
+		stopMove(s)
+	end
+	s.Target = nil
+	releaseAim(s)
+	log(status)
+end
+
+local function attackRanged(s, ctl, target, now)
+	local function aimAt(projectileSpeed)
+		local cam = workspace.CurrentCamera
+		if not cam then
+			return false
+		end
+		local pos = target.Position
+		if s.WeaponKind == "Scepter" and target.Size then
+			pos = pos + Vector3.new(0, math.clamp(CFG.ScepterAimHeight, 0, target.Size.Y * 0.45), 0)
+		end
+		local base = pos
+
+		Camera.lookAt(s, base)
+
+		local prev, prevAt = s.AimPrevious, s.AimPreviousAt
+		if prev and prevAt and now - prevAt > 0 and now - prevAt < 0.5 then
+			local vel = (pos - prev) / (now - prevAt)
+			local flight = (pos - s.Root.Position).Magnitude / math.max(projectileSpeed, 1)
+			pos = pos + Vector3.new(vel.X, 0, vel.Z) * math.min(flight, 1)
+		end
+		s.AimPrevious, s.AimPreviousAt = target.Position, now
+
+		local point = Aim.rangedAimPoint(s, target, s.AimProjectile, s.AimPower, base, now)
+		local vp = point or cam:WorldToViewportPoint(pos)
+		if vp.Z <= 0 then
+			return false
+		end
+		setAim(s, ctl.Aim, vp)
+		return true
+	end
+
+	local sel = ctl.Hotbar.selected()
+	local id = type(sel) == "table" and type(sel.itemId) == "string" and sel.itemId:match("^[^@]+")
+	local def = id and WeaponConfig.Weapons[id]
+	local projectile = def and WeaponConfig.Projectiles[def.projectile]
+	if not projectile or not ctl.Ranged then
+		log("Equipping " .. tostring(s.WeaponKind), target.Name)
+		return true
+	end
+
+	if s.AttackStartedAt and now - (s.LastDamageAt or s.AttackStartedAt) > CFG.NoDamageTimeout then
+		dropTarget(s, target, now, 12, "Switching enemy: no damage confirmed")
+		return true
+	end
+
+	s.AimProjectile = projectile
+	s.AimPower = projectile.drawSeconds
+		and math.clamp(CFG.BowDraw / projectile.drawSeconds, 0.05, 1)
+		or 1
+	s.AimMiss = nil
+
+	if not aimAt(projectile.speedMax or 100) then
+		log("Target behind the camera", target.Name)
+		return true
+	end
+
+	if s.AimMiss and s.AimMiss > (projectile.targetRadius or 1.5) + 3.5 and not s.BowDrawAt then
+		s.ShotBlockedAt = s.ShotBlockedAt or now
+		if now - s.ShotBlockedAt > 2.5 then
+			s.ShotBlockedAt = nil
+			dropTarget(s, target, now, 6, "Switching enemy: no clean shot")
+			return true
+		end
+		log("No clean shot - waiting", target.Name)
+		return true
+	end
+	s.ShotBlockedAt = nil
+
+	local cooldown = projectile.cooldownSeconds or 0.5
+	local attackCd = def.standard and def.standard.AttackCooldown
+	if type(attackCd) == "table" and type(attackCd.min) == "number" then
+		cooldown = math.max(cooldown, attackCd.min)
+	end
+
+	if projectile.drawSeconds then
+		if not s.BowDrawAt then
+			if now < s.NextAttack then
+				log("Waiting for bow cooldown", target.Name)
+				return true
+			end
+			ctl.Ranged.setHeld(true)
+			s.RangedHeld, s.BowDrawAt = true, now
+			log("Drawing bow", target.Name)
+			return true
+		end
+		local draw = math.clamp(CFG.BowDraw, projectile.minDraw or 0.12, projectile.drawSeconds)
+		if now - s.BowDrawAt < draw then
+			log("Drawing bow", target.Name)
+			return true
+		end
+		ctl.Ranged.setHeld(false)
+		s.RangedHeld, s.BowDrawAt = nil, nil
+		cooldown = math.max(0.05, cooldown - draw)
+	else
+		if now < s.NextAttack then
+			log("Waiting for cast cooldown", target.Name)
+			return true
+		end
+		ctl.Ranged.setHeld(true)
+		ctl.Ranged.setHeld(false)
+	end
+
+	s.AttackStartedAt = s.AttackStartedAt or now
+	s.LastSwingAt = now
+	s.NextAttack = now + math.max(CFG.Interval, cooldown)
+	log(s.MobRetreating and "Casting while dodging" or "Casting", target.Name)
+	return true
+end
+
+local function reroute(s, now)
+	if now < (s.MobRouteRetryAt or 0) then
+		return
+	end
+	stopMove(s)
+	s.MobRouteAttempts = (s.MobRouteAttempts or 0) + 1
+	if s.MobRouteAttempts > 3 then
+		skipUntil[s.Target] = now + 12
+		s.Target = nil
+		log("Trying another enemy")
+		return
+	end
+	local off = s.SideOffset
+	if off then
+		s.SideOffset = Vector3.new(-off.Z, 0, off.X)
+	end
+	s.PathFailures, s.MobRouteRetryAt = 0, now + 0.6
+	s.ProgressAt, s.ProgressPosition = now, s.Root.Position
+	log("Trying another angle", s.Target.Name)
+end
+
+local function engage(s, now)
+	local target = s.Target
+	local pos = s.Root.Position
+	local surface = clampToPart(target, pos)
+	local dist = (pos - surface).Magnitude
+	local kind = s.WeaponKind or "Sword"
+	local ranged = kind ~= "Sword"
+
+	local inRange
+	if ranged then
+		inRange = dist <= reachLimits(s).Reach + 4 and lineOfSight(s, target)
+	else
+		inRange = dist <= ATTACK_RANGE
+	end
+
+	local ctl = (inRange or s.MobRetreating) and Ctl.get()
+	if not ctl then
+		releaseAim(s)
+		s.MobHolding = false
+		return false
+	end
+
+	if not s.MobHolding and not s.MobRetreating then
+		stopMove(s, true)
+	end
+	s.MobHolding = true
+	s.MobRouteAttempts, s.PathFailures = 0, 0
+	s.ProgressAt, s.ProgressPosition = now, s.Root.Position
+
+	local equipped, switching = Weapon.ensure(kind)
+	if switching then
+		releaseHold(s)
+		s.NextAttack = now + 0.4
+		log("Equipping " .. kind, target.Name)
+		return true
+	elseif not equipped then
+		log("No " .. kind .. " in hotbar", target.Name)
+		return true
+	end
+
+	if ranged then
+		return attackRanged(s, ctl, target, now)
+	end
+
+	local aimed, other = meleeAimed(s, ctl, target)
+	if not aimed and other then
+		s.Target, target, aimed = other, other, true
+		s.SideOffset, s.Watch, s.AimBlockedAt = nil, nil, nil
+	end
+	if not aimed then
+		s.AttackStartedAt, s.LastDamageAt, s.LastSwingAt = nil, nil, nil
+		s.AimBlockedAt = s.AimBlockedAt or now
+		local blocked = now - s.AimBlockedAt
+		if blocked >= 4 then
+			s.AimBlockedAt = nil
+			dropTarget(s, target, now, 8, "Switching enemy: view blocked")
+			return true
+		end
+		if blocked >= 0.8 and now >= (s.AimStepAt or 0) then
+			s.AimStepAt = now + 1.2
+			local away = s.Root.Position - target.Position
+			local flat = Vector3.new(away.X, 0, away.Z)
+			if flat.Magnitude > 0.1 then
+				s.AimSide = -(s.AimSide or 1)
+				local side = Vector3.new(-flat.Z, 0, flat.X).Unit * 5 * s.AimSide
+				local step = walkStep(s, s.Root.Position + side) or walkStep(s, s.Root.Position - side)
+				if step then
+					s.MoveGoal, s.AimStepUntil = step, now + 0.8
+					log("View blocked - stepping aside", target.Name)
+					return true
+				end
+			end
+		end
+		Camera.lookAt(s, target.Position)
+		log("Aiming at enemy", target.Name)
+		return true
+	end
+	s.AimBlockedAt = nil
+
+	if s.AttackStartedAt and now - (s.LastDamageAt or s.AttackStartedAt) > CFG.NoDamageTimeout then
+		dropTarget(s, target, now, 12, "Switching enemy: no damage confirmed")
+		return true
+	end
+	if now < s.NextAttack then
+		log("Waiting for attack interval", target.Name)
+		return true
+	end
+	if not ctl.Animation.swingReady() then
+		s.NextAttack = now + math.max(0.02, ctl.Animation.swingReadyIn())
+		log("Weapon cooldown", target.Name)
+		return true
+	end
+
+	ctl.Input.actOnce()
+	s.AttackStartedAt = s.AttackStartedAt or now
+	s.LastSwingAt = now
+	local cd = 0
+	local sel = ctl.Hotbar.selected and ctl.Hotbar.selected()
+	local id = type(sel) == "table" and type(sel.itemId) == "string" and sel.itemId:match("^[^@]+")
+	local def = id and WeaponConfig.Weapons[id]
+	local attackCd = def and def.standard and def.standard.AttackCooldown
+	if type(attackCd) == "table" and type(attackCd.min) == "number" then
+		cd = attackCd.min + 0.03
+	end
+	s.NextAttack = now + math.max(CFG.Interval, cd)
+	log("Swing requested", target.Name)
+	return true
+end
+
+local function mobWatch(s, hum, root, now)
+	local limit = CFG.MobStuckTimeout
+	if limit <= 0 or not s.Target then
+		return false
+	end
+	local gap = (root.Position - clampToPart(s.Target, root.Position)).Magnitude
+	local w = s.Watch
+	if not w or w.Target ~= s.Target then
+		s.Watch = {
+			Target = s.Target,
+			Position = root.Position,
+			At = now,
+			BestGap = gap,
+			Wedges = s.WedgeCount or 0,
+		}
+		return false
+	end
+	local hitting = s.LastDamageAt and now - s.LastDamageAt < math.min(limit, 4)
+	if hitting or gap < w.BestGap - 1 then
+		w.BestGap, w.At = gap, now
+	end
+	if hitting or (root.Position - w.Position).Magnitude > 2.5 then
+		w.Position, w.WallAt, w.Jumped = root.Position, nil, nil
+		if hitting then
+			w.Wedges = s.WedgeCount or 0
+			return false
+		end
+	end
+	local wedged = (s.WedgeCount or 0) - w.Wedges >= 3
+	local vel = root.AssemblyLinearVelocity
+	local pushing = hum.MoveDirection.Magnitude > 0.5 and Vector3.new(vel.X, 0, vel.Z).Magnitude < 1
+	if pushing then
+		w.WallAt = w.WallAt or now
+		if now - w.WallAt >= 1 and not w.Jumped then
+			hum.Jump, w.Jumped = true, true
+		elseif now - w.WallAt >= 2.5 then
+			w.WallAt, w.Jumped = nil, nil
+			w.Sides = (w.Sides or 0) + 1
+			if w.Sides <= 2 then
+				reroute(s, now)
+				log("Stuck on a wall - another side", s.Target and s.Target.Name)
+				return true
+			end
+		end
+	else
+		w.WallAt, w.Jumped = nil, nil
+	end
+	if not wedged and now - w.At < limit and (w.Sides or 0) <= 2 then
+		return false
+	end
+	skipUntil[s.Target] = now + 15
+	releaseHold(s)
+	releaseAim(s)
+	stopMove(s)
+	s.Target, s.Watch = nil, nil
+	if hum.FloorMaterial ~= Enum.Material.Air then
+		hum.Jump, s.JumpAt = true, os.clock()
+	end
+	log("Stuck too long - switching enemy")
+	return true
+end
+
+local idle = {}
+local function unstick(now)
+	if not CFG.UnstickEnabled then
+		return
+	end
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not root or not hum or hum.Health <= 0 then
+		idle.Anchor, idle.Since = nil, nil
+		return
+	end
+
+	local working = now - workAt < 3
+	if working or not idle.Anchor or (root.Position - idle.Anchor).Magnitude > 4 then
+		idle.Anchor, idle.Since = root.Position, now
+		return
+	end
+	if now - idle.Since < CFG.UnstickAfter then
+		return
+	end
+	idle.Anchor, idle.Since = root.Position, now
+	if S then
+		if S.Target then
+			skipUntil[S.Target] = now + 30
+		end
+		releaseHold(S)
+		releaseAim(S)
+		stopMove(S)
+		S.Target = nil
+	end
+	log("Idle too long - dropping target")
+end
+
+local Rush = {}
+do
+	Rush.SlimesToEnter = 50
+	pcall(function()
+		local v = require(Shared.Config).Hub.Ruins.SlimesToEnter
+		Rush.SlimesToEnter = tonumber(v) or 50
+	end)
+
+	function Rush.clock()
+		local t = workspace:GetServerTimeNow()
+		local into = t % 3600
+		return 3600 - into, into, math.floor(t / 3600)
+	end
+
+	function Rush.format(sec)
+		sec = math.max(0, math.floor(sec))
+		return ("%d:%02d"):format(math.floor(sec / 60), sec % 60)
+	end
+
+	function Rush.morten()
+		local folder = workspace:FindFirstChild("RuinsBoss")
+		local m = folder and folder:FindFirstChild("Morten")
+		if m and m:IsA("BasePart") and Enemy.valid(m, true) then
+			return m
+		end
+	end
+
+	function Rush.ruinsAnchor()
+		local anchor = workspace:FindFirstChild("RuinsArrivalAnchor")
+		if anchor and anchor:IsA("Model") then
+			return anchor:GetPivot().Position
+		end
+		if anchor and anchor:IsA("BasePart") then
+			return anchor.Position
+		end
+		return Vector3.new(4656, 241, 1909)
+	end
+
+	function Rush.inRuins(root)
+		return (root.Position - Rush.ruinsAnchor()).Magnitude < 900
+	end
+
+	local function touchPart(model)
+		local p = model and model:FindFirstChild("TouchPart", true)
+		return p and p:IsA("BasePart") and p or nil
+	end
+
+	function Rush.ruinsPortal()
+		local hub = workspace:FindFirstChild("Hub")
+		return touchPart(hub and hub:FindFirstChild("RUINS"))
+	end
+
+	function Rush.hubPortal()
+		local ruins = workspace:FindFirstChild("Ruins")
+		return touchPart(ruins and ruins:FindFirstChild("HUB", true))
+	end
+
+	function Rush.ownPortal()
+		local id = tostring(LocalPlayer.UserId)
+		for _, model in ipairs(workspace:GetChildren()) do
+			if model:IsA("Model") and model.Name:match("^Island_(%d+):") == id then
+				local hub = model:FindFirstChild("HUB")
+				local part = hub and hub:FindFirstChild("TouchPart")
+				if part and part:IsA("BasePart") then
+					return part
+				end
+			end
+		end
+	end
+
+	function Rush.move(s, goal, now)
+		local root = s.Root
+		local delta = goal - root.Position
+		local target = goal
+		if delta.Magnitude > 300 then
+			local mid = root.Position + delta.Unit * 300
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = {s.Character}
+			local hit = workspace:Raycast(mid + Vector3.new(0, 80, 0), Vector3.new(0, -200, 0), params)
+			if hit and hit.Material ~= Enum.Material.Water then
+				target = hit.Position + Vector3.new(0, 3, 0)
+			end
+		end
+		return travel(s, target, now) and target == goal
+	end
+
+	function Rush.usePortal(s, root, portal, now, status)
+		s.Target = nil
+		local look = portal.CFrame.LookVector
+		look = Vector3.new(look.X, 0, look.Z)
+		look = look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+		local toSelf = root.Position - portal.Position
+		toSelf = Vector3.new(toSelf.X, 0, toSelf.Z)
+		local ahead = toSelf:Dot(look)
+		local sign = ahead >= 0 and 1 or -1
+		local sideways = (toSelf - look * ahead).Magnitude
+
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = {s.Character, portal.Parent}
+		local function onGround(p)
+			local hit = workspace:Raycast(p + Vector3.new(0, 8, 0), Vector3.new(0, -40, 0), params)
+			return hit and hit.Position + Vector3.new(0, 3, 0) or p
+		end
+
+		if sideways > 1.6 or math.abs(ahead) > 9.5 then
+			Rush.PortalSince = nil
+			local lineUp = onGround(portal.Position + look * sign * 8)
+			Rush.move(s, lineUp, now)
+			log(status, ("portal (%d studs)"):format(math.floor((lineUp - root.Position).Magnitude)))
+			return true
+		end
+
+		Rush.PortalSince = Rush.PortalSince or now
+		s.MoveGoal, s.DirectWalk = onGround(portal.Position - look * sign * 6), true
+		if now >= (Rush.NextTouch or 0) and type(firetouchinterest) == "function" then
+			Rush.NextTouch = now + 1
+			for _, part in ipairs(s.Character:GetChildren()) do
+				if part:IsA("BasePart") then
+					pcall(firetouchinterest, part, portal, 0)
+					pcall(firetouchinterest, part, portal, 1)
+				end
+			end
+		end
+		if now - Rush.PortalSince > 12 then
+			Rush.PortalSince = nil
+			stopMove(s)
+			return false, true
+		end
+		log(status, "entering portal")
+		return true
+	end
+
+	function Rush.step(s, root, now)
+		if not CFG.BossRush then
+			return false
+		end
+		local toRise, since, hour = Rush.clock()
+		local morten = Rush.morten()
+		if morten then
+			Rush.SeenAt, Rush.SeenHour = now, hour
+		end
+		if Rush.SeenHour == hour and not morten and now - (Rush.SeenAt or 0) > 30 then
+			Rush.DoneHour = hour
+		end
+
+		local inRuins = Rush.inRuins(root)
+		if inRuins and not morten then
+			Rush.RuinsSince = Rush.RuinsSince or now
+			if since < 15 * 60 and now - Rush.RuinsSince > 20 then
+				Rush.DoneHour = hour
+			end
+		else
+			Rush.RuinsSince = nil
+		end
+
+		local unlocked = (tonumber(LocalPlayer:GetAttribute("RuinsSlimes")) or 0) >= Rush.SlimesToEnter
+		local wantRuins = unlocked
+			and Rush.DoneHour ~= hour
+			and Rush.FailedHour ~= hour
+			and (morten ~= nil or since < 15 * 60 - 30 or toRise <= 60)
+
+		if wantRuins and not inRuins then
+			local portal = Rush.ruinsPortal()
+			if not portal then
+				return false
+			end
+			local busy, failed = Rush.usePortal(s, root, portal, now,
+				(morten or since < 15 * 60) and "Boss Rush: Morten is up - to the Ruins"
+				or "Boss Rush: Morten rises in " .. Rush.format(toRise))
+			if failed then
+				Rush.FailedHour = hour
+			end
+			return busy
+		end
+
+		if wantRuins or not inRuins then
+			return false
+		end
+
+		local back = Rush.hubPortal()
+		if not back then
+			log("Boss Rush: looking for the way back")
+			return false
+		end
+		local busy, failed = Rush.usePortal(s, root, back, now, "Boss Rush: back to the hub")
+		if failed then
+			Rush.FailedHour = hour
+		end
+		return busy
+	end
+
+	function Rush.mortenPromoted(root)
+		return Rush.inRuins(root) and Rush.morten() ~= nil
+	end
+end
+
+local Start = {Done = false}
+
+function Start.step(s, root, now)
+	if Start.Done then
+		return false
+	end
+
+	local function finish(status)
+		Start.Done = true
+		Rush.PortalSince = nil
+		stopMove(s)
+		s.Target, s.PathFailures = nil, 0
+		log(status)
+		return false
+	end
+
+	Start.BeginAt = Start.BeginAt or now + CFG.StartDelay
+	if now < Start.BeginAt then
+		log("Startup: settling")
+		return true
+	end
+
+	local portal = Rush.ownPortal()
+
+	if not portal or (root.Position - portal.Position).Magnitude > 400 then
+		return finish("Startup: already away from your island")
+	end
+
+	Start.From = Start.From or portal.Position
+	Start.Attempts = Start.Attempts or 0
+
+	if now - Start.BeginAt > 120 then
+		return finish("Startup: portal timed out - farming here")
+	end
+
+	if (root.Position - Start.From).Magnitude > 300 then
+		Start.Settle = Start.Settle or now + 3
+		if now < Start.Settle then
+			log("Startup: arrived at the central island")
+			return true
+		end
+		return finish("Startup: farming from the central island")
+	end
+
+	local busy, failed = Rush.usePortal(s, root, portal, now, "Startup: going through your portal")
+	if failed then
+		Start.Attempts = Start.Attempts + 1
+		if Start.Attempts >= CFG.StartAttempts then
+			return finish("Startup: could not use your portal - farming here")
+		end
+		return true
+	end
+	return busy
+end
+
+local function newState(char, hum, root, target)
+	S = {
+		Character = char,
+		Humanoid = hum,
+		Root = root,
+		Target = target,
+		ProgressAt = os.clock(),
+		ProgressPosition = root.Position,
+		NextAttack = 0,
+		NextEquip = 0,
+		PathFailures = 0,
+	}
+	return S
+end
+
+local function reset()
+	local s = S
+	S = nil
+	if not s then
+		return
+	end
+	releaseHold(s)
+	releaseAim(s)
+	stopMove(s)
+end
+
+local function step(now)
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not root or not hum or hum.Health <= 0 then
+		reset()
+		Camera.release()
+		log("Waiting for respawn")
+		return
+	end
+
+	if now < manualUntil then
+		log("Paused - manual movement")
+		return
+	end
+	if UserInputService:GetFocusedTextBox() then
+		if S then
+			releaseAim(S)
+			if not S.Paused then
+				stopMove(S)
+				S.Paused = true
+			end
+		end
+		log("Paused - typing")
+		return
+	end
+
+	local s = S
+	if s and (s.Character ~= char or s.Root ~= root) then
+		reset()
+		s = nil
+	end
+	if s and s.Paused then
+		s.Paused = false
+		s.ProgressAt = now
+		s.AttackStartedAt, s.LastDamageAt = nil, nil
+	end
+
+	promoteMorten = Rush.mortenPromoted(root)
+
+	if CFG.StartAtCentralIsland and not Start.Done then
+		if not s then
+			s = newState(char, hum, root, nil)
+		end
+		if Start.step(s, root, now) then
+			return
+		end
+	end
+
+	if CFG.BossRush then
+		if not s then
+			s = newState(char, hum, root, nil)
+		end
+		if Rush.step(s, root, now) then
+			Rush.Active = true
+			return
+		end
+		if Rush.Active then
+			Rush.Active = false
+			stopMove(s)
+			s.Target, s.PathFailures = nil, 0
+		end
+	end
+
+	local inReach = Enemy.nearestInReach(root, s and s.Target, now)
+
+	if s and s.Target and now >= (s.NextPriorityScan or 0) then
+		s.NextPriorityScan = now + 0.5
+		local currentPri = priorityOf(s.Target:GetAttribute("EnemyId"))
+		local scanned = Enemy.pick(root)
+		if scanned and scanned ~= s.Target and priorityOf(scanned:GetAttribute("EnemyId")) > currentPri then
+			releaseAim(s)
+			stopMove(s)
+			s.Target, inReach = nil, nil
+			log("Higher-priority enemy spotted", scanned.Name)
+		end
+	end
+
+	local alive = s and s.Target and Enemy.valid(s.Target)
+	if not s or not alive or (inReach and inReach ~= s.Target) then
+		local pick = Enemy.choose(root, inReach)
+		if not pick then
+			if s and not s.Waiting then
+				releaseAim(s)
+				stopMove(s)
+				s.Waiting = true
+			end
+			Camera.release()
+			log("Waiting for enemies")
+			return
+		end
+		if s then
+			s.Waiting = false
+			releaseHold(s)
+			releaseAim(s)
+			s.Target = pick
+			s.SpacingRetryAt = nil
+			s.SideOffset, s.SideChosen, s.Crowd = nil, nil, nil
+			stopMove(s)
+			s.AttackStartedAt, s.LastDamageAt, s.LastSwingAt = nil, nil, nil
+			s.MobHolding, s.MobRouteAttempts, s.MobRouteRetryAt = nil, nil, nil
+			s.AimBlockedAt, s.ShotBlockedAt, s.Watch = nil, nil, nil
+			s.PathFailures = 0
+			s.ProgressAt, s.ProgressPosition = now, root.Position
+		else
+			s = newState(char, hum, root, pick)
+		end
+	end
+
+	local kind = CFG.Weapon
+	if s.WeaponKind ~= kind then
+		releaseHold(s)
+	end
+	s.WeaponKind = kind
+	if now >= (s.NextEquip or 0) then
+		Weapon.ensure(kind)
+	end
+
+	s.RangedLimits = (BOSSES[s.Target:GetAttribute("EnemyId")] and kind ~= "Sword"
+		and Enemy.isActionBoss(s.Target))
+		and {Reach = 20.5, Engage = 18.5, Dodge = 17}
+		or nil
+
+	if mobWatch(s, hum, root, now) then
+		return
+	end
+
+	local threats = CFG.AutoBackstep and {} or nil
+	do
+		local avoid, crowd = {}, (not s.SideOffset) and {} or nil
+		for _, other in ipairs(CollectionService:GetTagged("Enemy")) do
+			if other ~= s.Target and Enemy.valid(other, true) then
+				local d = (root.Position - clampToPart(other, root.Position)).Magnitude
+				if threats and d <= math.max(ATTACK_RANGE, WALK_COMBAT_DISTANCE) + 5 then
+					table.insert(threats, other)
+				end
+				if d <= 12 then
+					table.insert(avoid, other.Position)
+				end
+				if crowd and (other.Position - s.Target.Position).Magnitude <= 18 then
+					table.insert(crowd, other.Position)
+				end
+			end
+		end
+		s.AvoidPoints = avoid
+		if crowd then
+			s.Crowd = crowd
+		end
+	end
+
+	if spikeStep(s, now) then
+		engage(s, now)
+		log("Walking out of boss spikes", s.Target and s.Target.Name)
+		return
+	end
+
+	local holding = backstep(s, threats, now)
+	local attacking = engage(s, now)
+	if attacking and (s.MobRetreating or now >= (s.SpacingRetryAt or 0)) then
+		return
+	end
+	if not s.Target then
+		return
+	end
+	if holding then
+		log(s.MobRetreating and "Dodging" or "Holding position", s.Target.Name)
+		return
+	end
+
+	local _, goal = sideGoal(s, s.Target)
+	if not goal then
+		reroute(s, now)
+		return
+	end
+
+	local wasAtGoal = s.Arrived
+	travel(s, goal, now)
+	if (s.PathFailures or 0) >= 3 then
+		reroute(s, now)
+		return
+	end
+
+	local toGoal = (root.Position - goal).Magnitude
+	if toGoal <= 3 or (root.Position - s.ProgressPosition).Magnitude > 0.5 then
+		s.ProgressAt, s.ProgressPosition = now, root.Position
+	elseif now - s.ProgressAt >= CFG.StuckTimeout then
+		reroute(s, now)
+		return
+	end
+
+	if toGoal <= 1.5 then
+
+		if wasAtGoal then
+			reroute(s, now)
+		else
+			log("At stand-off position", s.Target.Name)
+		end
+	else
+		log("Travelling to enemy", s.Target.Name)
+	end
+end
+
+local MOVE_KEYS = {
+	Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D,
+	Enum.KeyCode.Up, Enum.KeyCode.Down, Enum.KeyCode.Left, Enum.KeyCode.Right,
+	Enum.KeyCode.Space,
+}
+
+local function manualInput()
+	if UserInputService:GetFocusedTextBox() then
+		return false
+	end
+	for _, key in ipairs(MOVE_KEYS) do
+		if UserInputService:IsKeyDown(key) then
+			return true
+		end
+	end
+	return false
+end
+
+local Coins = {}
+
+do
+	local WORDS = {"coin", "gold", "money", "cash", "gem"}
+	local reader, readerName
+
+	local function valueOf(inst)
+		if inst and inst:IsA("ValueBase") and type(inst.Value) == "number" then
+			return inst.Value
+		end
+		return nil
+	end
+
+	local function looksLikeCoins(name)
+		name = name:lower()
+		for _, w in ipairs(WORDS) do
+			if name:find(w, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function fromPath(path)
+		if path:sub(1, 1) == "@" then
+			local attr = path:sub(2)
+			return function()
+				local v = LocalPlayer:GetAttribute(attr)
+				return type(v) == "number" and v or nil
+			end, path
+		end
+		local parts = {}
+		for piece in path:gmatch("[^%./\\]+") do
+			parts[#parts + 1] = piece
+		end
+		if #parts == 0 then
+			return nil
+		end
+		return function()
+			for _, root in ipairs({LocalPlayer, LocalPlayer:FindFirstChild("leaderstats")}) do
+				local node = root
+				for _, piece in ipairs(parts) do
+					node = node and node:FindFirstChild(piece)
+				end
+				local v = valueOf(node)
+				if v then
+					return v
+				end
+			end
+			return nil
+		end, path
+	end
+
+	local function discover()
+
+		local attrs = {}
+		pcall(function()
+			attrs = LocalPlayer:GetAttributes()
+		end)
+		for name, v in pairs(attrs) do
+			if type(v) == "number" and looksLikeCoins(name) then
+				return function()
+					local n = LocalPlayer:GetAttribute(name)
+					return type(n) == "number" and n or nil
+				end, "@" .. name
+			end
+		end
+
+		local roots = {LocalPlayer:FindFirstChild("leaderstats")}
+		for _, child in ipairs(LocalPlayer:GetChildren()) do
+			if child:IsA("Folder") or child:IsA("Configuration") then
+				roots[#roots + 1] = child
+			end
+		end
+		for _, root in ipairs(roots) do
+			if root then
+				for _, child in ipairs(root:GetDescendants()) do
+					if valueOf(child) and looksLikeCoins(child.Name) then
+						return function()
+							return valueOf(child)
+						end, root.Name .. "." .. child.Name
+					end
+				end
+			end
+		end
+		return nil
+	end
+
+	function Coins.read()
+		if not reader then
+			if type(CFG.CoinPath) == "string" and CFG.CoinPath ~= "" then
+				reader, readerName = fromPath(CFG.CoinPath)
+			end
+			if not reader then
+				reader, readerName = discover()
+			end
+			if reader and CFG.Verbose then
+				print("[SlimeFarm] coins read from " .. tostring(readerName))
+			end
+		end
+		if not reader then
+			return nil
+		end
+		local ok, v = pcall(reader)
+		if not ok then
+
+			reader, readerName = nil, nil
+			return nil
+		end
+		return v
+	end
+end
+
+local Report = {
+	BaseSlimes = nil,
+	LastSlimes = nil,
+	LastItems = nil,
+	LastIron = nil,
+	StartedAt = os.time(),
+	Rejoins = 0,
+	NextAt = 0,
+	Ticks = 0,
+	Sending = false,
+	Failures = 0,
+}
+
+do
+	local httpRequest
+	for _, name in ipairs({"request", "http_request"}) do
+		local fn = rawget(env, name) or rawget(_G, name)
+		if type(fn) == "function" then
+			httpRequest = fn
+			break
+		end
+	end
+	if not httpRequest then
+		for _, name in ipairs({"syn", "http", "fluxus"}) do
+			local holder = rawget(env, name) or rawget(_G, name)
+			if type(holder) == "table" and type(holder.request) == "function" then
+				httpRequest = holder.request
+				break
+			end
+		end
+	end
+
+	local fs = {}
+	for _, name in ipairs({"isfile", "readfile", "writefile", "delfile", "listfiles"}) do
+		local fn = rawget(env, name) or rawget(_G, name)
+		if type(fn) == "function" then
+			fs[name] = fn
+		end
+	end
+
+	local function interval()
+		return math.max(5, CFG.ReportInterval or 30)
+	end
+	local function resumeWindow()
+		return math.max(60, CFG.ReportResume or 300)
+	end
+	local function liveWindow()
+		return math.max(90, interval() * 3)
+	end
+	local OFFLINE_AFTER = 600
+
+	local function fileName(name)
+		return (tostring(name):gsub("%W", "_"))
+	end
+	local ME = fileName(LocalPlayer.Name)
+	local ACCT_PREFIX = "slimefarm_acct_"
+	local ACCT_PATH = ACCT_PREFIX .. ME .. ".json"
+	local ROSTER_PATH = "slimefarm_roster.json"
+	local SHARED_PATH = "slimefarm_shared.json"
+
+	local function readJson(path)
+		if not (fs.isfile and fs.readfile) then
+			return nil, false
+		end
+		local okExists, exists = pcall(fs.isfile, path)
+		if not okExists or not exists then
+			return nil, false
+		end
+		local ok, value = pcall(function()
+			return HttpService:JSONDecode(fs.readfile(path))
+		end)
+		if ok and type(value) == "table" then
+			return value, true
+		end
+		return nil, true
+	end
+
+	local function writeJson(path, value)
+		if not fs.writefile then
+			return false
+		end
+		return (pcall(function()
+			fs.writefile(path, HttpService:JSONEncode(value))
+		end))
+	end
+
+	local function rosterNames()
+		local names, seen = {}, {}
+		local function add(n)
+			if type(n) == "string" and n ~= "" and not seen[n] then
+				seen[n] = true
+				names[#names + 1] = n
+			end
+		end
+		if fs.listfiles then
+			for _, dir in ipairs({"", "."}) do
+				local ok, list = pcall(fs.listfiles, dir)
+				if ok and type(list) == "table" then
+					for _, p in ipairs(list) do
+						local base = tostring(p):match("([^/\\]+)$") or ""
+						add(base:match("^" .. ACCT_PREFIX .. "(.+)%.json$"))
+					end
+				end
+			end
+		end
+		local roster = readJson(ROSTER_PATH)
+		if type(roster) == "table" then
+			for _, n in ipairs(roster) do
+				add(n)
+			end
+		end
+		add(ME)
+		return names, seen
+	end
+
+	local function joinRoster()
+		local roster, exists = readJson(ROSTER_PATH)
+		if exists and roster == nil then
+			return
+		end
+		roster = type(roster) == "table" and roster or {}
+		for _, n in ipairs(roster) do
+			if n == ME then
+				return
+			end
+		end
+		roster[#roster + 1] = ME
+		writeJson(ROSTER_PATH, roster)
+	end
+
+	do
+		local saved = readJson(ACCT_PATH)
+		if saved and saved.webhook == CFG.Webhook and not saved.stopped
+			and type(saved.at) == "number" and os.time() - saved.at <= resumeWindow() then
+			if type(saved.startedAt) == "number" then
+				Report.StartedAt = saved.startedAt
+			end
+			if type(saved.baseSlimes) == "number" then
+				Report.BaseSlimes = saved.baseSlimes
+			end
+			if type(saved.slimes) == "number" then
+				Report.LastSlimes = saved.slimes
+			end
+			if type(saved.items) == "table" then
+				Report.LastItems = saved.items
+			end
+			if type(saved.iron) == "number" then
+				Report.LastIron = saved.iron
+			end
+			Report.Rejoins = (type(saved.rejoins) == "number" and saved.rejoins or 0) + 1
+		end
+	end
+
+	local function send(method, url, body)
+		local res
+		local ok = pcall(function()
+			res = httpRequest({
+				Url = url,
+				Method = method,
+				Headers = {
+					["Content-Type"] = "application/json",
+					["User-Agent"] = "SlimeFarm/1.0",
+				},
+				Body = HttpService:JSONEncode(body),
+			})
+		end)
+		if not ok or type(res) ~= "table" then
+			return 0, ""
+		end
+		return res.StatusCode or res.status_code or res.Status or 0, res.Body or res.body or ""
+	end
+
+	local function slimeCounts()
+		local items = {}
+		pcall(function()
+			items = Weapon.items() or {}
+		end)
+		local total, map, known = 0, {}, next(items) ~= nil
+		for id, n in pairs(items) do
+			if type(id) == "string" and type(n) == "number" and n > 0
+				and id:lower():find("slime", 1, true) then
+				total = total + n
+				map[id] = n
+			end
+		end
+
+		local iron = tonumber(items.IronIngot) or 0
+		return total, map, known, iron
+	end
+
+	local function clock(seconds)
+		seconds = math.max(0, math.floor(seconds))
+		local d = math.floor(seconds / 86400)
+		local h = math.floor(seconds % 86400 / 3600)
+		local m = math.floor(seconds % 3600 / 60)
+		if d > 0 then
+			return ("%dd %dh %02dm"):format(d, h, m)
+		end
+		if h > 0 then
+			return ("%dh %02dm"):format(h, m)
+		end
+		return ("%dm %02ds"):format(m, seconds % 60)
+	end
+
+	local function comma(n)
+		local out = tostring(math.floor(n)):reverse():gsub("(%d%d%d)", "%1,"):reverse()
+		return (out:gsub("^,", ""))
+	end
+
+	local function checkIn(stopped)
+		local slimes, items, known, iron = slimeCounts()
+
+		if known then
+			Report.LastSlimes, Report.LastItems, Report.LastIron = slimes, items, iron
+		else
+			slimes = Report.LastSlimes or 0
+			items = Report.LastItems or {}
+			iron = Report.LastIron or 0
+		end
+
+		if Report.BaseSlimes == nil and known then
+			Report.BaseSlimes = slimes
+		end
+		writeJson(ACCT_PATH, {
+			name = LocalPlayer.Name,
+			webhook = CFG.Webhook,
+			at = os.time(),
+			startedAt = Report.StartedAt,
+			baseSlimes = Report.BaseSlimes,
+			slimes = slimes,
+			items = items,
+			iron = iron,
+			known = known or Report.LastSlimes ~= nil,
+			rejoins = Report.Rejoins,
+			stopped = stopped == true,
+		})
+	end
+
+	local function gather()
+		local now = os.time()
+		local names = rosterNames()
+		local live, counted, unreadable = {}, {}, false
+		for _, n in ipairs(names) do
+			local a, exists = readJson(ACCT_PREFIX .. n .. ".json")
+			if exists and a == nil then
+				unreadable = true
+			end
+			if a and a.webhook == CFG.Webhook and not a.stopped and type(a.at) == "number" then
+				a.key = n
+				local age = now - a.at
+				if age <= OFFLINE_AFTER then
+					counted[#counted + 1] = a
+				end
+				if age <= liveWindow() then
+					live[#live + 1] = a
+				end
+			end
+		end
+		table.sort(live, function(x, y)
+			return x.key < y.key
+		end)
+		return live, counted, unreadable
+	end
+
+	local function embed(final, live, counted, startedAt)
+		local now = os.time()
+		local elapsed = now - startedAt
+		local total, gained, inv, anyKnown, ironTotal = 0, 0, {}, false, 0
+		for _, a in ipairs(counted) do
+			anyKnown = anyKnown or a.known == true
+			ironTotal = ironTotal + (tonumber(a.iron) or 0)
+			local s = tonumber(a.slimes) or 0
+			total = total + s
+			if type(a.baseSlimes) == "number" then
+				gained = gained + math.max(0, s - a.baseSlimes)
+			end
+			if type(a.items) == "table" then
+				for id, n in pairs(a.items) do
+					if type(id) == "string" and type(n) == "number" then
+						inv[id] = (inv[id] or 0) + n
+					end
+				end
+			end
+		end
+		local rate = elapsed > 30 and gained / (elapsed / 3600) or 0
+
+		local rows = {}
+		for id, n in pairs(inv) do
+			if n > 0 then
+				rows[#rows + 1] = {id = id, n = n}
+			end
+		end
+		table.sort(rows, function(a, b)
+			if a.n == b.n then
+				return a.id < b.id
+			end
+			return a.n > b.n
+		end)
+		local lines, size = {}, 0
+		for i = 1, #rows do
+			local line = ("%s  **%s**"):format(rows[i].id, comma(rows[i].n))
+			if i > 20 or size + #line + 1 > 1000 then
+				lines[#lines + 1] = ("+%d more"):format(#rows - i + 1)
+				break
+			end
+			lines[#lines + 1] = line
+			size = size + #line + 1
+		end
+		local inventory = #lines > 0 and table.concat(lines, "\n") or (anyKnown and "none" or "waiting for the inventory")
+
+		local status
+		if final then
+			status = "**stopped**"
+		else
+			status = ("`farming on %d account%s`\nnext update <t:%d:R>")
+				:format(#live, #live == 1 and "" or "s", now + interval())
+		end
+
+		return {
+			username = "Slime Farm",
+			embeds = {{
+				title = "Slime Farm",
+				description = status,
+				color = final and 0xED4245 or 0x57F287,
+				fields = {
+					{name = "Total slimes", value = comma(total), inline = true},
+					{name = "Per hour", value = comma(rate), inline = true},
+					{name = "Gained", value = comma(gained), inline = true},
+					{name = "Time running", value = clock(elapsed), inline = true},
+					{name = "Accounts online", value = ("%d / %d"):format(#live, #counted), inline = true},
+					{name = "Iron ingots", value = comma(ironTotal), inline = true},
+					{name = "Inventory", value = inventory, inline = false},
+				},
+				footer = {text = "edited by " .. tostring(LocalPlayer.Name)},
+				timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+			}},
+		}
+	end
+
+	local function session(pool)
+		local shared, exists = readJson(SHARED_PATH)
+		if exists and shared == nil then
+			return nil
+		end
+		local now = os.time()
+		if shared and shared.webhook == CFG.Webhook and not shared.ended
+			and type(shared.edited) == "number" and now - shared.edited <= resumeWindow()
+			and type(shared.startedAt) == "number" then
+			return shared
+		end
+
+		local startedAt = Report.StartedAt
+		for _, a in ipairs(pool) do
+			if type(a.startedAt) == "number" and a.startedAt < startedAt then
+				startedAt = a.startedAt
+			end
+		end
+		return {webhook = CFG.Webhook, id = nil, startedAt = startedAt, edited = 0, fresh = true}
+	end
+
+	local function saveSession(s)
+		writeJson(SHARED_PATH, {
+			webhook = CFG.Webhook,
+			id = s.id,
+			startedAt = s.startedAt,
+			edited = s.edited,
+			by = ME,
+			ended = s.ended == true,
+		})
+	end
+
+	local function publish(final, live, counted, s)
+		Report.Sending = true
+		task.spawn(function()
+			local ok, err = pcall(function()
+			local body = embed(final, live, counted, s.startedAt)
+			local status, text
+			if s.id then
+				status, text = send("PATCH", CFG.Webhook .. "/messages/" .. s.id, body)
+			else
+
+				local again = readJson(SHARED_PATH)
+				if again and again.webhook == CFG.Webhook and again.id and not again.ended
+					and type(again.edited) == "number" and os.time() - again.edited <= resumeWindow() then
+					s.id = again.id
+					status, text = send("PATCH", CFG.Webhook .. "/messages/" .. s.id, body)
+				else
+					status, text = send("POST", CFG.Webhook .. "?wait=true", body)
+					if status >= 200 and status < 300 then
+						pcall(function()
+							local decoded = HttpService:JSONDecode(text)
+							if type(decoded) == "table" and decoded.id then
+								s.id = tostring(decoded.id)
+							end
+						end)
+					end
+				end
+			end
+
+			if status == 429 then
+
+				local wait = 30
+				pcall(function()
+					local decoded = HttpService:JSONDecode(text)
+					if type(decoded.retry_after) == "number" then
+						wait = math.max(wait, decoded.retry_after + 1)
+					end
+				end)
+				Report.NextAt = os.clock() + wait
+			elseif status == 404 and s.id then
+
+				s.id = nil
+				s.edited = os.time()
+				saveSession(s)
+			elseif status < 200 or status >= 300 then
+				Report.Failures = Report.Failures + 1
+				if Report.Failures == 1 or Report.Failures % 10 == 0 then
+					warn(("[SlimeFarm] webhook %s failed (%s)")
+						:format(s.id and "update" or "post", tostring(status)))
+				end
+			else
+				Report.Failures = 0
+				s.edited = os.time()
+				s.ended = final == true
+				if s.id then
+					saveSession(s)
+				end
+			end
+			end)
+			Report.Sending = false
+			if not ok then
+				warn("[SlimeFarm] report error: " .. tostring(err))
+			end
+		end)
+	end
+
+	local function myTurn(live, s)
+		local rank
+		for i, a in ipairs(live) do
+			if a.key == ME then
+				rank = i - 1
+				break
+			end
+		end
+		if rank == nil then
+			return false
+		end
+		if rank == 0 then
+			return true
+		end
+
+		local quiet = os.time() - (tonumber(s.edited) or 0)
+		return not s.fresh and quiet > interval() * (2 + rank)
+	end
+
+	function Report.ready()
+		return CFG.Report == true and httpRequest ~= nil
+			and type(CFG.Webhook) == "string" and CFG.Webhook ~= ""
+	end
+
+	function Report.step(now)
+		if not Report.ready() or now < Report.NextAt then
+			return
+		end
+		Report.NextAt = now + interval()
+		Report.Ticks = Report.Ticks + 1
+		checkIn(false)
+		joinRoster()
+
+		if Report.Ticks < 2 or Report.Sending then
+			return
+		end
+		local live, counted, unreadable = gather()
+		local s = session(live)
+		if not s then
+			return
+		end
+		if s.fresh and unreadable then
+			return
+		end
+		if myTurn(live, s) then
+			publish(false, live, counted, s)
+		end
+	end
+
+	function Report.finish()
+		if not Report.ready() then
+			return
+		end
+		checkIn(false)
+		local live, counted = gather()
+		local others = {}
+		for _, a in ipairs(live) do
+			if a.key ~= ME then
+				others[#others + 1] = a
+			end
+		end
+		checkIn(true)
+		if #others > 0 then
+			return
+		end
+
+		local s = session(live)
+		if s and s.id then
+			Report.Sending = false
+			publish(true, others, counted, s)
+		end
+	end
+
+	if CFG.Report and not httpRequest then
+		warn("[SlimeFarm] reporting off: this executor exposes no request() function")
+	end
+	if CFG.Report and not (fs.readfile and fs.writefile and fs.isfile) then
+		warn("[SlimeFarm] shared report needs readfile/writefile/isfile; this executor is missing one")
+	end
+end
+
+local onFarmToggle
+local function setFarm(on)
+	if not running or on == farmOn then
+		return
+	end
+	farmOn = on
+	if on then
+		manualUntil = 0
+		idle.Anchor, idle.Since = nil, nil
+		if Perf.hide then
+			pcall(Perf.hide)
+		end
+		log("Farm turned ON")
+	else
+		reset()
+		Camera.release()
+		Rush.Active, Rush.PortalSince = false, nil
+		if Perf.show then
+			pcall(Perf.show)
+		end
+		log("Farm turned OFF")
+	end
+	if onFarmToggle then
+		pcall(onFarmToggle, on)
+	end
+end
+
+if CFG.ToggleKey then
+	perfConns[#perfConns + 1] = UserInputService.InputBegan:Connect(function(input, processed)
+		if not processed and input.KeyCode == CFG.ToggleKey then
+			setFarm(not farmOn)
+		end
+	end)
+end
+
+local CounterGui
+if CFG.Counter then
+	local COLORS = {
+		{key = "pink", label = "Pink", color = Color3.fromRGB(255, 120, 190)},
+		{key = "green", label = "Green", color = Color3.fromRGB(90, 210, 100)},
+		{key = "orange", label = "Orange", color = Color3.fromRGB(255, 160, 50)},
+		{key = "blue", label = "Blue", color = Color3.fromRGB(80, 150, 255)},
+	}
+	local KINDS = {"slime", "gel", "jelly"}
+
+	-- which colour row an inventory key belongs to (nil = not a slime drop)
+	local function colorIndex(id)
+		local low = id:lower()
+		local isDrop = false
+		for _, k in ipairs(KINDS) do
+			if low:find(k, 1, true) then
+				isDrop = true
+				break
+			end
+		end
+		if not isDrop then
+			return nil
+		end
+		for i, c in ipairs(COLORS) do
+			if low:find(c.key, 1, true) then
+				return i
+			end
+		end
+		-- the plain "Slime Gel" (no colour in its name) is the green one
+		if low:gsub("[%s_]", ""):match("^slimegel") then
+			return 2
+		end
+		return nil
+	end
+
+	local function comma(n)
+		local s = tostring(math.floor(n)):reverse():gsub("(%d%d%d)", "%1,"):reverse()
+		return (s:gsub("^,", ""))
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "SlimeCounterGui"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 1000
+	local parented = pcall(function()
+		gui.Parent = gethui()
+	end)
+	if not parented or not gui.Parent then
+		gui.Parent = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+
+	local ROW_H = 24
+	local frame = Instance.new("Frame")
+	frame.Name = "Panel"
+	frame.Size = UDim2.fromOffset(170, 30 + ROW_H * (#COLORS + 1) + 44)
+	frame.Position = UDim2.new(1, -180, 0, 10)
+	frame.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
+	frame.BackgroundTransparency = 0.15
+	frame.BorderSizePixel = 0
+	frame.Active = false -- never swallow the bot's virtual clicks
+	frame.Parent = gui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Size = UDim2.new(1, 0, 0, 28)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 14
+	title.TextColor3 = Color3.fromRGB(235, 235, 240)
+	title.Text = "Slime Counter"
+	title.Parent = frame
+
+	local function makeRow(index, name, color)
+		local y = 30 + (index - 1) * ROW_H
+		local dot = Instance.new("Frame")
+		dot.Size = UDim2.fromOffset(12, 12)
+		dot.Position = UDim2.fromOffset(12, y + 6)
+		dot.BackgroundColor3 = color
+		dot.BorderSizePixel = 0
+		dot.Parent = frame
+		Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.Position = UDim2.fromOffset(30, y)
+		label.Size = UDim2.fromOffset(60, ROW_H)
+		label.Font = Enum.Font.Gotham
+		label.TextSize = 13
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.TextColor3 = Color3.fromRGB(210, 210, 220)
+		label.Text = name
+		label.Parent = frame
+
+		local value = Instance.new("TextLabel")
+		value.BackgroundTransparency = 1
+		value.Position = UDim2.fromOffset(90, y)
+		value.Size = UDim2.fromOffset(68, ROW_H)
+		value.Font = Enum.Font.GothamBold
+		value.TextSize = 14
+		value.TextXAlignment = Enum.TextXAlignment.Right
+		value.TextColor3 = color
+		value.Text = "0"
+		value.Parent = frame
+		return value
+	end
+
+	local values = {}
+	for i, c in ipairs(COLORS) do
+		values[i] = makeRow(i, c.label, c.color)
+	end
+
+	local upBase, upStart = 0, os.clock()
+	local uptimeLabel = Instance.new("TextLabel")
+	uptimeLabel.BackgroundTransparency = 1
+	uptimeLabel.Position = UDim2.fromOffset(0, 30 + #COLORS * ROW_H + 4)
+	uptimeLabel.Size = UDim2.new(1, 0, 0, ROW_H)
+	uptimeLabel.Font = Enum.Font.Gotham
+	uptimeLabel.TextSize = 13
+	uptimeLabel.TextColor3 = Color3.fromRGB(170, 170, 185)
+	uptimeLabel.Text = "Uptime 0:00:00"
+	uptimeLabel.Parent = frame
+
+	local button = Instance.new("TextButton")
+	button.Name = "FarmToggle"
+	button.Size = UDim2.fromOffset(150, 26)
+	button.Position = UDim2.fromOffset(10, 30 + (#COLORS + 1) * ROW_H + 6)
+	button.Font = Enum.Font.GothamBold
+	button.TextSize = 14
+	button.TextColor3 = Color3.fromRGB(255, 255, 255)
+	button.BorderSizePixel = 0
+	button.Parent = frame
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
+
+	local function paint(on)
+		button.Text = on and "OFF" or "ON"
+		button.BackgroundColor3 = on and Color3.fromRGB(200, 60, 60) or Color3.fromRGB(60, 170, 90)
+	end
+	paint(farmOn)
+	button.MouseButton1Click:Connect(function()
+		setFarm(not farmOn)
+	end)
+	onFarmToggle = function(on)
+		paint(on)
+		if on then
+			upStart = os.clock()
+		else
+			upBase = upBase + (os.clock() - upStart)
+		end
+	end
+
+	local printed = false
+	local function refresh()
+		local items = {}
+		pcall(function()
+			items = Weapon.items() or {}
+		end)
+		local counts, total, matched = {0, 0, 0, 0}, 0, {}
+		for id, n in pairs(items) do
+			if type(id) == "string" and type(n) == "number" and n > 0 then
+				local i = colorIndex(id)
+				if i then
+					counts[i] = counts[i] + n
+					total = total + n
+					matched[#matched + 1] = id .. "=" .. n
+				end
+			end
+		end
+		for i, v in ipairs(values) do
+			v.Text = comma(counts[i])
+		end
+		local up = math.floor(upBase + (farmOn and os.clock() - upStart or 0))
+		uptimeLabel.Text = ("Uptime %d:%02d:%02d"):format(math.floor(up / 3600), math.floor(up % 3600 / 60), up % 60)
+		if not printed and next(items) ~= nil then
+			printed = true
+			if CFG.Verbose then
+				table.sort(matched)
+				print("[SlimeFarm] counter matched: " .. (#matched > 0 and table.concat(matched, ", ") or "nothing"))
+			end
+		end
+	end
+
+	CounterGui = gui
+	task.spawn(function()
+		while running and gui.Parent do
+			pcall(refresh)
+			task.wait(1)
+		end
+	end)
+end
+
+local renderName = "SlimeFarmMove_" .. HttpService:GenerateGUID(false)
+local heartbeat, damageConn
+local nextStep, errorUntil = 0, 0
+
+local function stop(stale)
+	if not running then
+		return
+	end
+	running = false
+	reset()
+	Camera.release()
+	if heartbeat then
+		heartbeat:Disconnect()
+	end
+	if damageConn then
+		damageConn:Disconnect()
+	end
+	if CounterGui then
+		pcall(CounterGui.Destroy, CounterGui)
+		CounterGui = nil
+	end
+	pcall(function()
+		RunService:UnbindFromRenderStep(renderName)
+	end)
+	for _, c in ipairs(perfConns) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	perfConns = {}
+	if not stale then
+		pcall(Report.finish)
+	end
+	print("[SlimeFarm] stopped")
+end
+
+heartbeat = RunService.Heartbeat:Connect(function()
+	if not running or not farmOn then
+		return
+	end
+	local now = os.clock()
+	if now < nextStep or now < errorUntil then
+		return
+	end
+	nextStep = now + 0.05
+	local ok, err = pcall(step, now)
+	pcall(Report.step, now)
+	if ok then
+		pcall(unstick, now)
+		if S and S.NextAttack and S.NextAttack > now then
+			nextStep = math.min(nextStep, S.NextAttack)
+		end
+	else
+		reset()
+		errorUntil = now + 2
+		log("Retrying after error")
+		warn("[SlimeFarm] " .. tostring(err))
+	end
+end)
+
+RunService:BindToRenderStep(renderName, Enum.RenderPriority.Last.Value + 1, function()
+	if not running or not farmOn then
+		return
+	end
+	local s = S
+	local now = os.clock()
+	if manualInput() then
+		manualUntil = now + 0.2
+		if s and not s.Paused then
+			stopMove(s, false, true)
+			releaseAim(s)
+			s.Paused = true
+		end
+		Camera.release()
+		return
+	end
+	if now < manualUntil then
+		return
+	end
+	if s and not s.Paused and s.Humanoid.Parent and s.Humanoid.Health > 0 then
+		if (s.MobHolding or s.MobRetreating) and not s.Humanoid.SeatPart and Enemy.valid(s.Target) then
+			faceTarget(s)
+		else
+			clearFacing(s)
+		end
+		applyMove(s)
+	end
+end)
+
+do
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local dealt = remotes and remotes:FindFirstChild("DamageDealt")
+	if dealt and dealt:IsA("RemoteEvent") then
+		damageConn = dealt.OnClientEvent:Connect(function(pos, amount)
+			if not running or type(amount) ~= "number" or amount <= 0 then
+				return
+			end
+			local now = os.clock()
+			local s = S
+			if s and s.Target and s.LastSwingAt and now - s.LastSwingAt <= 2
+				and typeof(pos) == "Vector3"
+				and (pos - clampToPart(s.Target, pos)).Magnitude <= 6 then
+				s.LastDamageAt = now
+			end
+		end)
+	end
+end
+
+perfConns[#perfConns + 1] = LocalPlayer.CharacterAdded:Connect(function()
+	reset()
+end)
+
+env.SlimeFarmHeadless = {Stop = stop, Config = CFG, Report = Report,
+	DataModel = game, JobId = game.JobId, State = function() return S end}
+
+print(("[SlimeFarm] running | weapon=%s | targets=%d | priority: PinkSlime > slimes > KingSlime > Morten")
+	:format(CFG.Weapon, #MOBS))
