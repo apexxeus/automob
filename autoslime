@@ -22,6 +22,20 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
+
+-- Anti-AFK: reset Roblox's idle timer while this script is running.
+-- The connection is added to perfConns so stop() disconnects it cleanly.
+do
+	local VirtualUser = game:GetService("VirtualUser")
+	local antiAfkConn = LocalPlayer.Idled:Connect(function()
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new(0, 0))
+		end)
+	end)
+	perfConns[#perfConns + 1] = antiAfkConn
+end
+
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 
 local EnemyConfig = require(Shared.Config.EnemyConfig)
