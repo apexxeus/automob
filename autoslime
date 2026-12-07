@@ -22,20 +22,6 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
-
--- Anti-AFK: reset Roblox's idle timer while this script is running.
--- The connection is added to perfConns so stop() disconnects it cleanly.
-do
-	local VirtualUser = game:GetService("VirtualUser")
-	local antiAfkConn = LocalPlayer.Idled:Connect(function()
-		pcall(function()
-			VirtualUser:CaptureController()
-			VirtualUser:ClickButton2(Vector2.new(0, 0))
-		end)
-	end)
-	perfConns[#perfConns + 1] = antiAfkConn
-end
-
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 
 local EnemyConfig = require(Shared.Config.EnemyConfig)
@@ -92,6 +78,14 @@ local CFG = {
 	Kill3D = false,
 	KillRemoteAnimators = false,
 	Verbose = true,
+
+	AntiAfk = true,
+	AutoRejoin = true,
+	RejoinDelay = 5,
+	RejoinRetry = 12,
+	AutoExecute = true,
+	AutoExecUrl = "",
+	AutoExecFile = "SlimeFarm.lua",
 }
 
 local ATTACK_RANGE = math.huge
@@ -815,6 +809,123 @@ local function log(status, target)
 	lastStatus, lastTarget = status, target
 	if CFG.Verbose then
 		print(("[SlimeFarm] %s | %s"):format(status, target))
+	end
+end
+
+-- ===== Anti-AFK + auto-reconnect + auto-execute =====
+do
+	local TeleportService = game:GetService("TeleportService")
+	local CoreGui = game:GetService("CoreGui")
+	local VirtualUser = game:GetService("VirtualUser")
+
+	-- anti-AFK: answer Roblox's idle event, plus a keep-alive ping every 2 minutes
+	if CFG.AntiAfk then
+		perfConns[#perfConns + 1] = LocalPlayer.Idled:Connect(function()
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new(0, 0))
+			end)
+		end)
+		task.spawn(function()
+			while running do
+				task.wait(120)
+				pcall(function()
+					VirtualUser:CaptureController()
+					VirtualUser:ClickButton2(Vector2.new(0, 0))
+				end)
+			end
+		end)
+		print("[SlimeFarm] anti-AFK on")
+	end
+
+	-- auto-execute: queue this script to run again after the next teleport/rejoin
+	if CFG.AutoExecute then
+		local queueFn
+		for _, name in ipairs({"queue_on_teleport", "queueonteleport"}) do
+			local fn = rawget(env, name) or rawget(_G, name)
+			if type(fn) == "function" then
+				queueFn = fn
+				break
+			end
+		end
+		if not queueFn then
+			for _, holder in ipairs({"syn", "fluxus"}) do
+				local h = rawget(env, holder) or rawget(_G, holder)
+				if type(h) == "table" and type(h.queue_on_teleport) == "function" then
+					queueFn = h.queue_on_teleport
+					break
+				end
+			end
+		end
+
+		local inner
+		if type(CFG.AutoExecUrl) == "string" and CFG.AutoExecUrl ~= "" then
+			inner = ("loadstring(game:HttpGet(%q))()"):format(CFG.AutoExecUrl)
+		elseif type(CFG.AutoExecFile) == "string" and CFG.AutoExecFile ~= ""
+			and type(isfile) == "function" and type(readfile) == "function"
+			and isfile(CFG.AutoExecFile) then
+			inner = ("loadstring(readfile(%q))()"):format(CFG.AutoExecFile)
+		end
+
+		if not queueFn then
+			warn("[SlimeFarm] auto-execute off: this executor has no queue_on_teleport")
+		elseif not inner then
+			warn("[SlimeFarm] auto-execute off: set CFG.AutoExecUrl, or save this script in your executor's workspace folder as "
+				.. tostring(CFG.AutoExecFile))
+		elseif env.SlimeFarmQueuedJob ~= game.JobId then
+			-- queue only once per server so re-running the script doesn't stack copies
+			env.SlimeFarmQueuedJob = game.JobId
+			local src = "if not game:IsLoaded() then game.Loaded:Wait() end task.wait(2) " .. inner
+			if pcall(queueFn, src) then
+				print("[SlimeFarm] auto-execute queued for the next teleport")
+			end
+		end
+	end
+
+	-- auto-reconnect
+	if CFG.AutoRejoin then
+		local rejoining = false
+		local function rejoin(reason)
+			if not running or rejoining then
+				return
+			end
+			rejoining = true
+			log("Disconnected - rejoining", tostring(reason))
+			task.spawn(function()
+				task.wait(CFG.RejoinDelay or 5)
+				while running do
+					pcall(function()
+						TeleportService:Teleport(game.PlaceId, LocalPlayer)
+					end)
+					-- if the teleport worked we never get past this wait
+					task.wait(CFG.RejoinRetry or 12)
+				end
+			end)
+		end
+
+		perfConns[#perfConns + 1] = GuiService.ErrorMessageChanged:Connect(function(msg)
+			if type(msg) == "string" and msg ~= "" then
+				rejoin(msg)
+			end
+		end)
+
+		task.spawn(function()
+			local ok, overlay = pcall(function()
+				return CoreGui:WaitForChild("RobloxPromptGui", 15):WaitForChild("promptOverlay", 15)
+			end)
+			if not ok or not overlay then
+				return
+			end
+			perfConns[#perfConns + 1] = overlay.ChildAdded:Connect(function(child)
+				if child.Name == "ErrorPrompt" then
+					rejoin("error prompt")
+				end
+			end)
+			if overlay:FindFirstChild("ErrorPrompt") then
+				rejoin("error prompt")
+			end
+		end)
+		print("[SlimeFarm] auto-reconnect on")
 	end
 end
 
