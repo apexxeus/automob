@@ -368,7 +368,7 @@ if CFG.Optimize then
 		end
 
 		local function hideGui(gui)
-			if Perf.on and gui:IsA("LayerCollector") and not keep[gui.Name] then
+			if Perf.on and not Perf.hold and gui:IsA("LayerCollector") and not keep[gui.Name] then
 				if guiWas[gui] == nil then
 					guiWas[gui] = gui.Enabled
 				end
@@ -606,6 +606,106 @@ if CFG.Optimize then
 		end
 	end
 
+	-- ---- show / open-inventory helpers ----
+	local NO_FORCE = {"loading", "intro", "transition", "splash", "cutscene", "blackout", "fade"}
+	local INVENTORY_NAMES = {
+		inventory = true, inventoryframe = true, inventorygui = true, inventorypanel = true,
+		inventorymenu = true, inventorywindow = true, inventoryui = true, inventorymain = true,
+	}
+
+	local function guiKept(name)
+		for _, n in ipairs(CFG.GuiKeep or {}) do
+			if n == name then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function noForce(name)
+		local low = name:lower()
+		for _, w in ipairs(NO_FORCE) do
+			if low:find(w, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- turn every game GUI back on and ignore the remembered values: the game rebuilds
+	-- its UI when the inventory opens, and the remembered value of a rebuilt GUI is stale
+	local function forceGuiOn(announce)
+		local sg = service("StarterGui")
+		if sg then
+			pcall(function()
+				sg:SetCoreGuiEnabled(Enum.CoreGuiType.All, true)
+			end)
+		end
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then
+			return
+		end
+		local names = {}
+		for _, g in ipairs(pg:GetChildren()) do
+			if g:IsA("LayerCollector") and not guiKept(g.Name) then
+				if guiWas[g] == nil then
+					guiWas[g] = g.Enabled
+				end
+				if not noForce(g.Name) then
+					setprop(g, "Enabled", true)
+				end
+				names[#names + 1] = g.Name .. (g.Enabled and "" or "(off)")
+			end
+		end
+		if announce and CFG.Verbose then
+			print("[SlimeFarm] ui shown: " .. table.concat(names, ", "))
+		end
+	end
+
+	-- best effort: switch on any GUI/frame named like an inventory window
+	local function openInventory()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then
+			return
+		end
+		local found = {}
+		for _, d in ipairs(pg:GetDescendants()) do
+			if INVENTORY_NAMES[d.Name:lower()] then
+				if d:IsA("LayerCollector") then
+					setprop(d, "Enabled", true)
+					found[#found + 1] = d:GetFullName()
+				elseif d.ClassName == "Frame" or d.ClassName == "ScrollingFrame" or d.ClassName == "CanvasGroup" then
+					local p = d
+					while p and p ~= pg do
+						if p:IsA("GuiObject") then
+							setprop(p, "Visible", true)
+						elseif p:IsA("LayerCollector") then
+							setprop(p, "Enabled", true)
+						end
+						p = p.Parent
+					end
+					found[#found + 1] = d:GetFullName()
+				end
+			end
+		end
+		if CFG.Verbose then
+			print("[SlimeFarm] inventory: " .. (#found > 0 and table.concat(found, ", ", 1, math.min(#found, 8)) or "no window with an inventory-like name found"))
+		end
+	end
+
+	-- INVENTORY button: show the game UI without stopping the farm
+	function Perf.openUi()
+		Perf.hold = true
+		forceGuiOn(true)
+		pcall(openInventory)
+	end
+	function Perf.closeUi()
+		Perf.hold = false
+		if Perf.on and Perf.hideGui then
+			Perf.hideGui()
+		end
+	end
+
 	-- OFF button: give the game its GUI, fps and graphics settings back
 	function Perf.show()
 		Perf.on = false
@@ -630,6 +730,8 @@ if CFG.Optimize then
 				setprop(gui, "Enabled", was)
 			end
 		end
+		Perf.hold = false
+		forceGuiOn(true)
 		for _, p in ipairs(Players:GetPlayers()) do
 			local char = p ~= LocalPlayer and p.Character
 			if char then
@@ -651,6 +753,7 @@ if CFG.Optimize then
 	-- ON button: hide everything and drop the quality again
 	function Perf.hide()
 		Perf.on = true
+		Perf.hold = false
 		if fpsCap > 0 then
 			setCap(fpsCap)
 		end
@@ -4320,7 +4423,7 @@ if CFG.Counter then
 	local ROW_H = 24
 	local frame = Instance.new("Frame")
 	frame.Name = "Panel"
-	frame.Size = UDim2.fromOffset(170, 30 + ROW_H * (#COLORS + 1) + 44)
+	frame.Size = UDim2.fromOffset(170, 30 + ROW_H * (#COLORS + 1) + 44 + (Perf.openUi and 36 or 0))
 	frame.Position = UDim2.new(1, -180, 0, 10)
 	frame.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
 	frame.BackgroundTransparency = 0.15
@@ -4407,8 +4510,42 @@ if CFG.Counter then
 	button.MouseButton1Click:Connect(function()
 		setFarm(not farmOn)
 	end)
+
+	local setUiState
+	if Perf.openUi then
+		local uiButton = Instance.new("TextButton")
+		uiButton.Name = "InventoryToggle"
+		uiButton.Size = UDim2.fromOffset(150, 26)
+		uiButton.Position = UDim2.fromOffset(10, 30 + (#COLORS + 1) * ROW_H + 38)
+		uiButton.Font = Enum.Font.GothamBold
+		uiButton.TextSize = 14
+		uiButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+		uiButton.BorderSizePixel = 0
+		uiButton.Parent = frame
+		Instance.new("UICorner", uiButton).CornerRadius = UDim.new(0, 6)
+
+		local uiOpen = false
+		setUiState = function(open)
+			uiOpen = open
+			uiButton.Text = open and "CLOSE UI" or "INVENTORY"
+			uiButton.BackgroundColor3 = open and Color3.fromRGB(200, 60, 60) or Color3.fromRGB(70, 110, 200)
+		end
+		setUiState(false)
+		uiButton.MouseButton1Click:Connect(function()
+			if uiOpen then
+				pcall(Perf.closeUi)
+				setUiState(false)
+			else
+				pcall(Perf.openUi)
+				setUiState(true)
+			end
+		end)
+	end
 	onFarmToggle = function(on)
 		paint(on)
+		if setUiState then
+			setUiState(false)
+		end
 		if on then
 			upStart = os.clock()
 		else
@@ -4480,6 +4617,9 @@ local function stop(stale)
 	pcall(function()
 		RunService:UnbindFromRenderStep(renderName)
 	end)
+	if Perf.show then
+		pcall(Perf.show)
+	end
 	for _, c in ipairs(perfConns) do
 		pcall(function()
 			c:Disconnect()
